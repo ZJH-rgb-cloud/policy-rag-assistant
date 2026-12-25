@@ -1,0 +1,75 @@
+server:
+  port: 8080
+
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/policy_rag?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: ${MYSQL_PASSWORD:change_me}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  # Redis：问答结果缓存（key = rag:cache:线路:问题哈希，TTL 见 app.cache.ttl-minutes）
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: 2s
+      connect-timeout: 2s
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  type-aliases-package: com.policy.rag.entity
+  configuration:
+    # 下划线字段名自动映射驼峰属性（doc_name -> docName），不开启的话查出来是 null
+    map-underscore-to-camel-case: true
+
+# 硅基流动配置
+siliconflow:
+  api-key: ${SILICONFLOW_API_KEY:}
+  # 模型名用硅基流动平台的完整 ID，下方为毕设常用免费模型
+  llm-model: Qwen/Qwen2.5-7B-Instruct
+  embedding-model: BAAI/bge-m3
+
+# Qdrant 向量库地址（原生 Windows 版，端口与 Docker 版一致）
+qdrant:
+  host: localhost
+  port: 6333
+  collection-name: policy_docs
+
+# 线路 B：Ollama 本地模型（本地 Embedding + 本地大模型）
+ollama:
+  host: http://localhost:11434
+  embed-model: nomic-embed-text
+  llm-model: qwen:7b
+
+# 线路 B 专用 Qdrant 集合（与 A 线隔离，便于对比实验）
+# 端口沿用实测跑通的 REST 6333；清单里的 6334 是 gRPC 端口，勿用
+qdrant-b:
+  host: localhost
+  port: 6333
+  collection-name: policy_doc_b
+  vector-size: 768
+
+# 登录鉴权（JWT）：secret 用于给 token 签名，换成任意长随机串即可（换了之后已签发的 token 全部失效）
+app:
+  jwt:
+    secret: ${JWT_SECRET:please-change-me-to-a-random-string-at-least-32-bytes}
+    expire-minutes: 120
+  # Redis 问答缓存有效期（分钟）
+  cache:
+    ttl-minutes: 30
+  # 智能助手（2026-12-23 新增）：阿里云百炼（通义千问 + 原生联网搜索）
+  # 与原有 A/B 两条 RAG 线路互不影响；api-key 通过环境变量 BAILIAN_API_KEY 注入，勿提交真实密钥
+  assistant:
+    api-key: ${BAILIAN_API_KEY:}
+    base-url: https://dashscope.aliyuncs.com
+    # 实测支持「强制联网搜索 + 返回来源链接」；想更省可改 qwen-flash
+    model: qwen-plus-latest
+    # 自动模式判定“本地命中”的最低相似度（top1 余弦分数，按实测校准）
+    local-top-score: 0.55
+    # 多轮记忆：携带最近 N 轮（一问一答算一轮）
+    history-turns: 3
+    # 联网来源最多返回条数
+    web-top-n: 5
+    max-tokens: 900
+    temperature: 0.5
+    timeout-ms: 45000
