@@ -1,0 +1,15 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+html { background: #34060d; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #2b1b1b;
+  min-height: 100vh;
+  /* 红金主题：深红渐变底 + 两处柔光，避免整页死板的纯红 */
+  background-color: #560c17;
+  background-image:
+    radial-gradient(1100px 520px at 10% -12%, rgba(255, 138, 110, .30), transparent 62%),
+    radial-gradient(900px 480px at 102% -6%, rgba(255, 190, 110, .16), transparent 58%),
+    linear-gradient(160deg, #7d1322 0%, #560c17 48%, #34060d 100%);
+  background-attachment: fixed;
+}

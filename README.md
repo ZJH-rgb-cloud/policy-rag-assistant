@@ -1,0 +1,219 @@
+# 政策智能问答系统（Policy RAG Assistant）
+
+> 面向政策文档的检索增强问答系统：支持**云端 / 本地双线路 A/B 对比**、**Redis 问答缓存**、**JWT 登录鉴权**，并额外提供「仅本地 / 自动 / 联网」三级路由的**智能助手**。
+
+后端 Spring Boot 3.3.5（JDK 21）+ MyBatis + MySQL 8 + Redis + Qdrant，前端 Vue 3 + Vite。支持 PDF 上传与纯文本入库，问答结果附来源片段；自动/联网模式下未入库的问题可交给大模型知识、免费天气接口或联网搜索兜底。
+
+| 登录页 | 智能助手（会话侧栏 + 逐字输出） | A/B 评测可视化 |
+|---|---|---|
+| ![登录](docs/images/login.png) | ![助手](docs/images/assistant.png) | ![评测](docs/images/eval.png) |
+
+## 核心功能
+
+| 模块 | 说明 | 实现要点 |
+|---|---|---|
+| 文档入库与检索 | 上传 PDF 或粘贴纯文本 → 分块 → 向量化 → 写入 Qdrant → 检索 top3 生成回答 | PDFBox 解析；`TextSplitter` 按 500 字 / 重叠 100 切块；bge-m3（1024 维）与 nomic-embed-text（768 维）分库存储 |
+| 双线路 A/B 对比 | 线路 A：硅基流动云端（bge-m3 + Qwen2.5-7B）；线路 B：Ollama 本地（nomic-embed-text + qwen:7b） | 两条独立 Service + 两份 Qdrant 集合（`policy_docs` / `policy_doc_b`），前端一键切换 |
+| 智能助手（三级路由） | `仅本地` / `自动`（默认） / `联网` 三种模式；答案带来源标签（本地 / 天气 / 联网 / 模型知识） | 自动模式先做本地检索并按 top1 相似度阈值分流；未命中时：天气→免费接口（Open-Meteo 主、wttr.in 备），政策/时效类→阿里云百炼原生接口联网搜索并附来源链接，其余→模型直答 |
+| 多轮对话 | 同一会话携带最近 3 轮上下文；天气追问「那后天呢」会从历史回溯城市 | `chat_record.session_id` 归组；`chat_record` 增加会话列由启动初始化器自动完成 |
+| 会话管理 | 历史会话列表、切换加载、删除会话、新建会话 | `GET /api/assistant/sessions`、`DELETE /api/assistant/sessions/{id}`；前端逐字打字机展示（仅展示层） |
+| Redis 问答缓存 | 仅本地 RAG 问答结果缓存 30 分钟，命中直接返回 | key = `rag:cache:线路:mode:问题哈希`；联网结果与模型直答**不缓存**；Redis 不可用时自动降级直连 |
+| 登录鉴权 | 注册 / 登录 / 退出，PBKDF2 加盐哈希存储密码，JWT（HS256）2 小时有效 | `AuthInterceptor` 拦截 `/api/**`、`/rag/**`（排除登录注册与健康检查）；前端 401 自动退回登录页 |
+| A/B 评测与可视化 | 固定 6 题对两条线路分别跑批，拆分检索/生成耗时，结果写 CSV 与 JSON 供页面展示 | `/eval/init` 灌入同一份测试文档保证公平；`/eval/run` 逐题计时；前端堆叠条形图 + 明细表 + 答案并排 |
+| 工程化 | 统一返回结构、全局异常处理、参数校验、外部调用超时与失败降级 | `GlobalExceptionHandler`（400/404/405/415/500 中文原因）、`@Valid`、`sendAsync().get(timeout)` 硬超时 |
+
+## 系统架构
+
+```
+┌────────────────────────── Vue 3 + Vite (5173) ──────────────────────────┐
+│  登录/注册   │  政策问答（线路 A/B、入库、缓存统计）  │  智能助手  │  A/B 评测 │
+└──────────────┴──────────────────┬────────────────────┴─────┬──────┴────┬─────┘
+                                  │ HTTP / JWT                │           │
+                    ┌─────────────▼───────────────────────────▼───────────▼─────┐
+                    │              Spring Boot 3.3.5 (8080)                      │
+                    │  AuthInterceptor  →  Controller  →  Service                │
+                    │                                                                
+                    │  RagService(A)      OllamaRagService(B)      AssistantService│
+                    │     │  bge-m3 + Qwen2.5-7B      │ nomic + qwen:7b  │ 路由判断    │
+                    │     │                            │                  ├─ 本地 RAG   │
+                    │  CacheService(Redis 6379)                         ├─ 天气工具   │
+                    │     │                                              └─ 百炼联网   │
+                    └─────┼───────────────┼──────────────────┬──────────────────────┘
+                          ▼               ▼                  ▼
+                   Qdrant 6333     Ollama 11434       硅基流动 / 阿里云百炼 / Open-Meteo
+                   policy_docs     (可选，线路 B)       (外部 API，超时与降级保护)
+                   policy_doc_b
+                          │
+                   MySQL policy_rag（doc_info / chat_record / sys_user）
+```
+
+**一次提问的路径（自动模式）**：向量化问题 → Qdrant top3 → 取最高相似度与阈值 0.55 比较 → 命中则把片段拼进提示词由模型基于原文作答（标「本地政策库」）；未命中则按问题类型分流到天气 / 联网 / 模型直答。每个答案都带 `route`、`routeLabel`、耗时与来源信息。
+
+## 技术栈
+
+- **后端**：Java 21、Spring Boot 3.3.5、Maven、MyBatis（注解 SQL）、MySQL 8.0、Redis 5+、Qdrant 1.x、PDFBox、JUnit 依赖已引入（测试待补）
+- **模型服务**：硅基流动（`BAAI/bge-m3`、`Qwen/Qwen2.5-7B-Instruct`）、阿里云百炼（`qwen-plus-latest`，原生联网搜索）、Ollama（`nomic-embed-text`、`qwen:7b`，可选）
+- **前端**：Vue 3（`<script setup>`）、Vite 6、axios
+- **鉴权**：PBKDF2 密码哈希 + JWT（HS256）
+
+## 快速开始
+
+### 1. 前置依赖
+
+| 组件 | 版本/端口 | 是否必需 |
+|---|---|---|
+| JDK | 21 | 必需 |
+| Maven | 3.9+ | 必需 |
+| MySQL | 8.0，3306 | 必需 |
+| Redis | 6379（无密码即可） | 必需（不可用时缓存自动降级，不影响问答） |
+| Qdrant | 6333 | 必需（集合首次入库自动创建） |
+| Node.js | 20+ | 前端构建 |
+| Ollama | 11434，模型 `nomic-embed-text`、`qwen:7b` | 仅线路 B 需要 |
+
+### 2. 初始化数据库
+
+```bash
+mysql -uroot -p < backend/sql/schema.sql
+```
+
+`schema.sql` 会创建 `policy_rag` 库以及 `doc_info`、`chat_record` 两张表；`sys_user` 表由后端启动时的 `SchemaInitializer` 自动创建，无需手工执行。
+
+### 3. 配置密钥（不要写进代码）
+
+`backend/src/main/resources/application.yml` 中所有敏感项均为环境变量占位符：
+
+| 环境变量 | 用途 |
+|---|---|
+| `MYSQL_PASSWORD` | MySQL 密码（用户名默认 `root`） |
+| `SILICONFLOW_API_KEY` | 硅基流动 API Key（线路 A 的 Embedding + 对话） |
+| `JWT_SECRET` | JWT 签名密钥（≥32 字节随机串） |
+| `BAILIAN_API_KEY` | 阿里云百炼 API Key（智能助手的直答 + 联网搜索） |
+
+Linux / macOS：
+
+```bash
+export MYSQL_PASSWORD=...
+export SILICONFLOW_API_KEY=...
+export JWT_SECRET=$(openssl rand -hex 32)
+export BAILIAN_API_KEY=...
+```
+
+Windows PowerShell：
+
+```powershell
+$env:MYSQL_PASSWORD="..."; $env:SILICONFLOW_API_KEY="..."; $env:JWT_SECRET="..."; $env:BAILIAN_API_KEY="..."
+```
+
+也可以自行新建 `application-local.yml`（已被 `.gitignore` 忽略）覆盖对应字段。
+
+### 4. 启动
+
+```bash
+# 后端（8080）
+cd backend
+mvn -DskipTests package
+java -jar target/policy-rag-backend-0.0.1-SNAPSHOT.jar
+
+# 前端（5173，代理 /api /rag /eval 到 8080）
+cd frontend
+npm install
+npm run dev
+```
+
+浏览器打开 `http://localhost:5173`，注册账号或登录后即可使用。
+
+> 天气工具走 Open-Meteo / wttr.in，免费无需 Key；首次入库或首次提问时会调用外部接口，请确保网络可访问硅基流动、阿里云百炼。
+
+## 配置说明（application.yml）
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `siliconflow.llm-model` / `embedding-model` | `Qwen/Qwen2.5-7B-Instruct` / `BAAI/bge-m3` | 线路 A 模型 |
+| `ollama.llm-model` / `embed-model` | `qwen:7b` / `nomic-embed-text` | 线路 B 模型 |
+| `qdrant.collection-name` / `qdrant-b.collection-name` | `policy_docs` / `policy_doc_b` | 两条线路独立集合 |
+| `app.jwt.expire-minutes` | `120` | token 有效期 |
+| `app.cache.ttl-minutes` | `30` | Redis 缓存有效期 |
+| `app.assistant.model` | `qwen-plus-latest` | 智能助手模型 |
+| `app.assistant.local-top-score` | `0.55` | 自动模式判定“本地命中”的相似度阈值 |
+| `app.assistant.history-turns` | `3` | 多轮对话携带的历史轮数 |
+
+## 接口概览
+
+完整的请求/响应示例、错误码与鉴权范围见 **[接口文档](docs/接口文档.md)**。主要接口：
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| POST | `/api/auth/register`、`/api/auth/login` | 否 | 注册 / 登录，返回 JWT |
+| POST | `/rag/loadDoc` | 是 | 线路 A 纯文本入库 |
+| POST | `/rag/ask` | 是 | 线路 A 问答 |
+| POST | `/api/document/upload` | 是 | 线路 A 上传 PDF 并入库 |
+| POST | `/rag/b/ingest`、`/rag/b/chat` | 是 | 线路 B 入库 / 问答 |
+| GET | `/rag/cache/stats`、DELETE `/rag/cache` | 是 | 缓存统计 / 清空 |
+| GET | `/eval/latest`、`/eval/init`、`/eval/run` | 否 | 评测结果 / 重置测试库 / 跑批 |
+| POST | `/api/assistant/chat` | 是 | 智能助手提问（`sessionId`、`question`、`mode`） |
+| GET | `/api/assistant/sessions`、`/api/assistant/history` | 是 | 会话列表 / 会话历史 |
+| DELETE | `/api/assistant/sessions/{sessionId}` | 是 | 删除会话 |
+
+## 项目结构
+
+```
+policy-rag-assistant
+├── backend
+│   ├── pom.xml
+│   ├── sql/schema.sql                  # 建库建表脚本
+│   └── src/main
+│       ├── java/com/policy/rag
+│       │   ├── PolicyRagBackendApplication.java
+│       │   ├── common/                 # Result、GlobalExceptionHandler
+│       │   ├── config/                 # 拦截器、WebMvc、各 Properties、SchemaInitializer
+│       │   ├── controller/             # Auth / Document / Chat / Rag / RagB / Eval / Assistant / Test
+│       │   ├── dto/                    # 请求与响应 DTO
+│       │   ├── entity/                 # DocInfo / ChatRecord / SysUser
+│       │   ├── mapper/                 # MyBatis 注解 SQL
+│       │   ├── service/                # RagService / OllamaRagService / CacheService / EvalService / AssistantService / IntentRouter
+│       │   └── util/                   # SiliconFlowClient / OllamaClient / BailianClient / WeatherClient / QdrantClient / JwtUtil / PasswordHasher / TextSplitter ...
+│       └── resources/application.yml   # 敏感项全部为环境变量占位
+├── frontend
+│   ├── src/App.vue                     # 政策问答 / 智能助手 / A/B 评测三个视图
+│   ├── src/api.js                      # axios 封装 + token 注入 + 401 处理
+│   └── src/style.css                   # 红金主题
+└── docs
+    ├── 接口文档.md
+    └── images/                         # 界面截图
+```
+
+## 设计取舍与踩坑记录
+
+这一部分是开发过程中真实遇到并解决的主要问题：
+
+| 问题 | 原因 | 解决 |
+|---|---|---|
+| `/eval/run` 长时间卡死 | `HttpClient` 的 connect/request 超时对某些阻塞读不生效 | 改用 `sendAsync(...).get(timeout)` 做硬超时，固定 HTTP/1.1，失败重试一次 |
+| 评测跑完页面不刷新 | 拿到 `/eval/run` 结果后没有重新拉 `/eval/latest` | 前端 `runEval` 串行 `await` 刷新；后端把最近一次结果落盘 `rag_eval_last.json` |
+| 不同模式缓存互相干扰 | 同一问题在“仅本地”和“自动”下都命中同一 key | 缓存 key 加入 `mode` 维度；联网结果与模型直答不缓存，避免缓存时效性内容 |
+| 天气追问“那后天呢”被模型直答 | 路由规则只检查当前句中是否含天气词 | 增加追问正则，并从同一会话历史中回溯城市；`dayOffset` 支持今天/明天/后天 |
+| 百炼兼容接口联网后拿不到来源链接 | OpenAI 兼容模式不返回搜索来源 | 联网走百炼原生接口，读取 `search_info.search_results`（标题/链接/站点） |
+| 一键逐字输出后页面不更新 | 直接改刚 push 进数组的原始对象，不触发 Vue 响应式 | 改为修改数组里的代理对象，并配合光标动画与自动滚动 |
+| 接口出错时前端只看到 500 白页 | Controller 直接抛 `RuntimeException` | 新增 `@RestControllerAdvice` 统一输出 `{code,msg,data}`，配合 `@Valid` 参数校验 |
+| PDF 解析为空 | 只使用 PDFBox 抽文本，扫描件无文本层 | 已知限制，见下方「局限与改进方向」 |
+
+## 评测结果说明（请如实看待）
+
+- 评测脚本 `EvalService` 固定 6 个可从测试文档直接找到答案的问题，对 A/B 两条链路**分别计时**（检索 = 向量化 + Qdrant 召回；生成 = 模型调用）。
+- 页面展示的是**耗时数据**（平均检索、平均生成、平均总耗时等）。答案质量由人工按 0/1 打分后填入 `rag_eval_result.csv`，**不是系统自动判定**。
+- 评测时先执行 `/eval/init` 用同一份测试文档重置两条向量库，以保证公平；注意这会清空当前库中已有文档，生产/演示前需重新入库。
+- 由于 A/B 同时改变了 embedding 模型、生成模型与部署方式，耗时差异不能归因到单一因素；7B 级模型回答本身也会波动，单次结果仅作参考。
+
+## 局限与改进方向
+
+- 无单元测试；计划为 `JwtUtil`、`PasswordHasher`、`IntentRouter`、`TextSplitter`、缓存 key 生成补 JUnit 测试。
+- `/eval/**` 目前未纳入鉴权，演示环境可接受，正式部署需保护；`test` 接口同理。
+- `SessionId` 未与用户账号绑定，所有登录用户共享同一批会话（适合单机演示，多用户场景需加 user_id 隔离）。
+- 扫描件 PDF 无文本层，需要 OCR；向量入库尚未做文档去重和增量删除。
+- 本地命中阈值 0.55 是实测经验值，未做大规模标注校准。
+- 智能助手采用**规则 + 阈值路由**，并未使用 Agent 的工具调用（Function Calling）；如果后续要做，可把本地检索、天气、联网封装成工具由模型选择。
+
+## 声明
+
+- 本项目为本科毕业设计，**在 AI 编程工具辅助下完成**；本人负责需求拆解、方案选型、接口联调、问题排查与文档整理。
+- 仓库中不包含任何 API Key、数据库密码或 JWT 密钥；如需运行请按上文通过环境变量自行配置。
