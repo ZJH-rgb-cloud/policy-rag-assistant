@@ -1,0 +1,112 @@
+# 政策智能问答系统 · 一键部署（P0-4）
+# 用法：
+#   1) cp .env.example .env   并填写 MySQL 密码、JWT 密钥、模型 API Key
+#   2) docker compose up -d --build
+#   3) 浏览器打开 http://localhost（前端 Nginx 反向代理 /api /rag /eval 到后端）
+#
+# 默认不启动 Ollama：线路 A（硅基流动）可用；线路 B 需要本机已安装并启动 Ollama 11434。
+# 也可用容器内 Ollama：docker compose --profile ollama up -d，
+# 并在 .env 设置 OLLAMA_HOST=http://ollama:11434，然后拉取模型（见 README）。
+
+name: policy-rag-assistant
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: policy-rag-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-change_me}
+      MYSQL_DATABASE: policy_rag
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+    volumes:
+      - mysql_data:/var/lib/mysql
+      # 首次初始化数据卷时自动建库建表（schema.sql 可重复执行）
+      - ./backend/sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+
+  redis:
+    # 仅作问答缓存：关闭 RDB/AOF 持久化，并避免写盘失败时进入 MISCONF 拒写状态
+    image: redis:7-alpine
+    container_name: policy-rag-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--stop-writes-on-bgsave-error", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    container_name: policy-rag-qdrant
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  backend:
+    build:
+      context: ./backend
+    container_name: policy-rag-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    environment:
+      MYSQL_URL: "jdbc:mysql://mysql:3306/policy_rag?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true"
+      MYSQL_USERNAME: root
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change_me}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: 6333
+      QDRANT_B_HOST: qdrant
+      QDRANT_B_PORT: 6333
+      # 线路 B：默认指向宿主机 Ollama；用 --profile ollama 时在 .env 改成 http://ollama:11434
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      BAILIAN_API_KEY: ${BAILIAN_API_KEY:-}
+      JWT_SECRET: ${JWT_SECRET:-please-change-me-to-a-random-string-at-least-32-bytes}
+      TZ: Asia/Shanghai
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: policy-rag-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-80}:80"
+
+  # 可选：把 Ollama 也放进 Compose（首次拉取 qwen:7b 体积较大，约数 GB）
+  ollama:
+    image: ollama/ollama:latest
+    container_name: policy-rag-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+
+volumes:
+  mysql_data:
+  qdrant_data:
+  ollama_data:

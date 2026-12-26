@@ -3,15 +3,16 @@ server:
 
 spring:
   datasource:
-    url: jdbc:mysql://localhost:3306/policy_rag?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
+    # 默认本机 MySQL；Docker Compose 通过 MYSQL_URL=jdbc:mysql://mysql:3306/... 覆盖（见根目录 docker-compose.yml）
+    url: "${MYSQL_URL:jdbc:mysql://localhost:3306/policy_rag?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}"
+    username: ${MYSQL_USERNAME:root}
     password: ${MYSQL_PASSWORD:change_me}
     driver-class-name: com.mysql.cj.jdbc.Driver
   # Redis：问答结果缓存（key = rag:cache:线路:问题哈希，TTL 见 app.cache.ttl-minutes）
   data:
     redis:
-      host: localhost
-      port: 6379
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
       timeout: 2s
       connect-timeout: 2s
 
@@ -31,21 +32,21 @@ siliconflow:
 
 # Qdrant 向量库地址（原生 Windows 版，端口与 Docker 版一致）
 qdrant:
-  host: localhost
-  port: 6333
+  host: ${QDRANT_HOST:localhost}
+  port: ${QDRANT_PORT:6333}
   collection-name: policy_docs
 
 # 线路 B：Ollama 本地模型（本地 Embedding + 本地大模型）
 ollama:
-  host: http://localhost:11434
+  host: ${OLLAMA_HOST:http://localhost:11434}
   embed-model: nomic-embed-text
   llm-model: qwen:7b
 
 # 线路 B 专用 Qdrant 集合（与 A 线隔离，便于对比实验）
 # 端口沿用实测跑通的 REST 6333；清单里的 6334 是 gRPC 端口，勿用
 qdrant-b:
-  host: localhost
-  port: 6333
+  host: ${QDRANT_B_HOST:localhost}
+  port: ${QDRANT_B_PORT:6333}
   collection-name: policy_doc_b
   vector-size: 768
 

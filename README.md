@@ -51,14 +51,36 @@
 
 ## 技术栈
 
-- **后端**：Java 21、Spring Boot 3.3.5、Maven、MyBatis（注解 SQL）、MySQL 8.0、Redis 5+、Qdrant 1.x、PDFBox、JUnit 5（单测计划 P0-3 补齐）
+- **后端**：Java 21、Spring Boot 3.3.5、Maven、MyBatis（注解 SQL）、MySQL 8.0、Redis 5+、Qdrant 1.x、PDFBox、JUnit 5（8 个测试类 / 38 个用例，Mockito）
 - **模型服务**：硅基流动（`BAAI/bge-m3`、`Qwen/Qwen2.5-7B-Instruct`）、阿里云百炼（`qwen-plus-latest`，原生联网搜索）、Ollama（`nomic-embed-text`、`qwen:7b`，可选）
 - **前端**：Vue 3（`<script setup>`）、Vite 6、axios
 - **鉴权**：PBKDF2 密码哈希 + JWT（HS256）
+- **部署 / CI**：Docker Compose（MySQL + Redis + Qdrant + 后端 + Nginx 前端）、GitHub Actions（`mvn test` + `npm run build`）
 
 ## 快速开始
 
-### 1. 前置依赖
+### 方式一：Docker Compose 一键启动（推荐，无需本机装 MySQL / Redis / Qdrant）
+
+```bash
+cp .env.example .env      # 填写 MYSQL_PASSWORD、JWT_SECRET，按需填 SILICONFLOW_API_KEY / BAILIAN_API_KEY
+docker compose up -d --build
+docker compose logs -f backend   # 看到 Started PolicyRagBackendApplication 即就绪
+```
+
+- 前端：`http://localhost`（默认 80，可在 `.env` 改 `FRONTEND_PORT`）；后端：`http://localhost:8080`（`BACKEND_PORT`）。Nginx 已把 `/api`、`/rag`、`/eval` 反代到后端，并把评测超时放宽到 30 分钟。
+- MySQL 首次启动会自动执行 `backend/sql/schema.sql` 建库建表；`sys_user` 等由后端启动时自动补齐。数据分别落在 `mysql_data` / `qdrant_data` 数据卷。
+- Redis 仅作问答缓存：Compose 中已关闭 RDB/AOF 持久化（`--save "" --appendonly no`），无需额外配置。
+- 线路 B：默认让容器通过 `host.docker.internal:11434` 访问**宿主机已启动的 Ollama**。也可以 `docker compose --profile ollama up -d` 在容器里跑 Ollama，然后把 `.env` 的 `OLLAMA_HOST` 改成 `http://ollama:11434`，并拉取模型：
+  ```bash
+  docker compose exec ollama ollama pull nomic-embed-text
+  docker compose exec ollama ollama pull qwen:7b
+  ```
+- 停止：`docker compose down`；连同数据卷一起清空：`docker compose down -v`（会删库和向量，慎用）。
+- 说明：本仓库的 Compose 文件已做 YAML 语法与配置审查，但开发机未安装 Docker，**尚未在容器里实际拉起验证**；首次使用若遇镜像拉取失败或端口冲突，按 `docker compose logs` 排查即可。
+
+### 方式二：本机手动启动（开发 / 答辩本机）
+
+#### 1. 前置依赖
 
 | 组件 | 版本/端口 | 是否必需 |
 |---|---|---|
@@ -70,7 +92,7 @@
 | Node.js | 20+ | 前端构建 |
 | Ollama | 11434，模型 `nomic-embed-text`、`qwen:7b` | 仅线路 B 需要 |
 
-### 2. 初始化数据库
+#### 2. 初始化数据库
 
 ```bash
 mysql -uroot -p < backend/sql/schema.sql
@@ -82,7 +104,7 @@ mysql -uroot -p < backend/sql/schema.sql
 > 已有旧库升级时启动即自动加列；如需指定已有账号为管理员：`UPDATE sys_user SET role='ADMIN' WHERE username='demo01';`
 > 历史 `chat_record` 的 `user_id` 为 NULL 时不会出现在任何人的会话列表，可按需回填为对应账号 id。
 
-### 3. 配置密钥（不要写进代码）
+#### 3. 配置密钥（不要写进代码）
 
 `backend/src/main/resources/application.yml` 中所有敏感项均为环境变量占位符：
 
@@ -92,6 +114,8 @@ mysql -uroot -p < backend/sql/schema.sql
 | `SILICONFLOW_API_KEY` | 硅基流动 API Key（线路 A 的 Embedding + 对话） |
 | `JWT_SECRET` | JWT 签名密钥（≥32 字节随机串） |
 | `BAILIAN_API_KEY` | 阿里云百炼 API Key（智能助手的直答 + 联网搜索） |
+
+> 可选覆盖（都有本机默认值，Docker Compose 会自动传入）：`MYSQL_URL`、`MYSQL_USERNAME`、`REDIS_HOST`、`REDIS_PORT`、`QDRANT_HOST`、`QDRANT_PORT`、`QDRANT_B_HOST`、`QDRANT_B_PORT`、`OLLAMA_HOST`。
 
 Linux / macOS：
 
@@ -110,7 +134,7 @@ $env:MYSQL_PASSWORD="..."; $env:SILICONFLOW_API_KEY="..."; $env:JWT_SECRET="..."
 
 也可以自行新建 `application-local.yml`（已被 `.gitignore` 忽略）覆盖对应字段。
 
-### 4. 启动
+#### 4. 启动
 
 ```bash
 # 后端（8080）
@@ -128,6 +152,30 @@ npm run dev
 
 > 天气工具走 Open-Meteo / wttr.in，免费无需 Key；首次入库或首次提问时会调用外部接口，请确保网络可访问硅基流动、阿里云百炼。
 
+## 测试与 CI
+
+后端单元测试**不依赖** MySQL / Redis / Qdrant / 网络 / 任何 API Key，直接 `mvn test` 即可（38 个用例，约 2 秒）：
+
+```bash
+cd backend
+mvn test
+```
+
+| 测试类 | 用例数 | 覆盖内容 |
+|---|---|---|
+| `JwtUtilTest` | 5 | 签发/解析、payload 篡改、错误密钥、过期、格式错误 |
+| `PasswordHasherTest` | 4 | PBKDF2 哈希格式、正确/错误密码、随机盐、损坏格式不抛异常 |
+| `IntentRouterTest` | 6 | 天气/联网/直答路由顺序、多轮天气追问、日期偏移、城市提取 |
+| `TextSplitterTest` | 4 | 空文本、单块、长文本 500/100 重叠切分、按长度切块与非法参数 |
+| `CacheServiceTest` | 6 | key 组成、A/B 线路与模式隔离、问题空白归一化、空答案不缓存、Redis 故障降级 |
+| `EvalScorerTest` | 7 | NFKC 归一化、拒答正则真/假例、要点覆盖同义词、Recall@3 严格前 3 位、最近秩 P95、round4 |
+| `EvalDatasetTest` | 4 | 真实评测集加载校验（8 文档 / 40 题 / 32+8）、重复 key、引用不存在文档、应拒答题误配字段 |
+| `EvalServiceTest` | 2 | 汇总指标（正确率/拒答率/P95/冷热缓存/对比差值、错误样本不计延迟）、空列表 |
+
+**GitHub Actions**：`.github/workflows/ci.yml` 在 push 到 `main` 与 PR 时自动执行两个任务：
+- `Backend · JUnit`：JDK 21 + `mvn -B test`
+- `Frontend · Build`：Node 20 + `npm ci` + `npm run build`
+
 ## 配置说明（application.yml）
 
 | 配置项 | 默认值 | 说明 |
@@ -135,6 +183,7 @@ npm run dev
 | `siliconflow.llm-model` / `embedding-model` | `Qwen/Qwen2.5-7B-Instruct` / `BAAI/bge-m3` | 线路 A 模型 |
 | `ollama.llm-model` / `embed-model` | `qwen:7b` / `nomic-embed-text` | 线路 B 模型 |
 | `qdrant.collection-name` / `qdrant-b.collection-name` | `policy_docs` / `policy_doc_b` | 两条线路独立集合 |
+| `spring.datasource.url` / `spring.data.redis.host` / `qdrant.host` / `ollama.host` | `localhost`（各端口见 yml） | 均可用环境变量覆盖（见「配置密钥」下方说明），Docker Compose 已覆盖为服务名 |
 | `app.jwt.expire-minutes` | `120` | token 有效期 |
 | `app.cache.ttl-minutes` | `30` | Redis 缓存有效期 |
 | `app.assistant.model` | `qwen-plus-latest` | 智能助手模型 |
@@ -164,24 +213,33 @@ npm run dev
 
 ```
 policy-rag-assistant
+├── docker-compose.yml                  # MySQL + Redis + Qdrant + 后端 + Nginx 前端（可选 Ollama profile）
+├── .env.example                        # Compose / 本机环境变量模板（复制为 .env）
+├── .github/workflows/ci.yml            # CI：后端 mvn test + 前端 npm run build
 ├── backend
+│   ├── Dockerfile                      # 多阶段：Maven 构建 → JRE 21 运行
 │   ├── pom.xml
 │   ├── sql/schema.sql                  # 建库建表脚本
-│   └── src/main
-│       ├── java/com/policy/rag
-│       │   ├── PolicyRagBackendApplication.java
-│       │   ├── common/                 # Result、GlobalExceptionHandler
-│       │   ├── config/                 # 拦截器、WebMvc、各 Properties、SchemaInitializer
-│       │   ├── controller/             # Auth / Document / Chat / Rag / RagB / Eval / Assistant / Test
-│       │   ├── dto/                    # 请求与响应 DTO（含 EvalDataset / EvalRecord）
-│       │   ├── entity/                 # DocInfo / ChatRecord / SysUser
-│       │   ├── mapper/                 # MyBatis 注解 SQL
-│       │   ├── service/                # RagService / OllamaRagService / CacheService / EvalService / EvalScorer / AssistantService / IntentRouter
-│       │   └── util/                   # SiliconFlowClient / OllamaClient / BailianClient / WeatherClient / QdrantClient / JwtUtil / PasswordHasher / TextSplitter ...
-│       ├── resources/application.yml   # 敏感项全部为环境变量占位
-│       └── resources/eval/eval-dataset.json  # 40 题评测集（8 篇文档）
+│   └── src
+│       ├── main
+│       │   ├── java/com/policy/rag
+│       │   │   ├── PolicyRagBackendApplication.java
+│       │   │   ├── common/             # Result、GlobalExceptionHandler、ForbiddenException
+│       │   │   ├── config/             # 拦截器、WebMvc、各 Properties、SchemaInitializer
+│       │   │   ├── controller/         # Auth / Document / Chat / Rag / RagB / Eval / Assistant / Test
+│       │   │   ├── dto/                # 请求与响应 DTO（含 EvalDataset / EvalRecord）
+│       │   │   ├── entity/             # DocInfo / ChatRecord / SysUser
+│       │   │   ├── mapper/             # MyBatis 注解 SQL
+│       │   │   ├── service/            # RagService / OllamaRagService / CacheService / EvalService / EvalScorer / AssistantService / IntentRouter
+│       │   │   └── util/               # SiliconFlowClient / OllamaClient / BailianClient / WeatherClient / QdrantClient / JwtUtil / PasswordHasher / TextSplitter ...
+│       │   └── resources/
+│       │       ├── application.yml     # 敏感项与主机名均为环境变量占位（带本机默认值）
+│       │       └── eval/eval-dataset.json  # 40 题评测集（8 篇文档）
+│       └── test/java/com/policy/rag     # 8 个测试类 / 38 个 JUnit 用例
 ├── frontend
-│   ├── src/App.vue                     # 政策问答 / 智能助手 / A/B 评测三个视图
+│   ├── Dockerfile                      # Node 构建 → Nginx 托管
+│   ├── nginx.conf                      # 静态资源 + /api /rag /eval 反向代理（超时 30 分钟）
+│   ├── src/App.vue                     # 政策问答（含 A/B 评测面板）/ 智能助手
 │   ├── src/api.js                      # axios 封装 + token 注入 + 401 处理
 │   └── src/style.css                   # 红金主题
 └── docs
@@ -254,8 +312,8 @@ policy-rag-assistant
 
 ## 局限与改进方向
 
-- 尚无 JUnit 单元测试；下一步（P0-3）为 `JwtUtil`、`PasswordHasher`、`IntentRouter`、`TextSplitter`、`CacheService`、`EvalScorer`、`EvalDataset`、`EvalService.summary` 补约 25 个单测，并加 GitHub Actions（`mvn test` + `npm run build`）。
-- 尚无 `docker-compose` 一键部署（P0-4 计划）；当前按上文手动启动 MySQL / Redis / Qdrant / Ollama / 前后端。
+- Docker Compose 文件与配置已做静态校验，但开发机未安装 Docker，**尚未在容器中实际拉起验证**；首次部署若遇镜像版本/网络/端口问题按 `docker compose logs` 排查。
+- 测试为纯单元测试（38 个，不依赖外部服务）；尚未补 Spring MVC 集成测试（MockMvc）与真实 Qdrant/Redis 的端到端测试。
 - 评测仍是 40 题、单次运行、规则判分；后续可多轮重复取均值与方差、按 runId 归档结果、把人工抽检分数回填做一致性分析。
 - 评测写操作已限制为 ADMIN，但当前没有后台用户管理界面与操作审计日志，管理员由 SQL 或「首个注册用户」指定；评测结果仍是共享的单份 `rag_eval_last.json`。
 - 会话已按 `user_id` 隔离（2026-12-26）；但文档库与向量集合仍是全局共享，尚未做按用户/租户的知识库隔离与文档归属。
