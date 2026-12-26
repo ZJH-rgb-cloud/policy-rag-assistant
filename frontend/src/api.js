@@ -107,19 +107,19 @@ export function clearCache() {
   return http.delete('/rag/cache').then(unwrap) // data: {cleared}
 }
 
-// ---------- A/B 双链路评测（2026-12-17 新增：评测可视化） ----------
+// ---------- A/B 双链路评测（2026-12-26 评测重建：40 题新口径） ----------
 export function evalLatest() {
-  return http.get('/eval/latest').then(unwrap) // data: {savedAt, summary, records, csv} 或 null
+  return http.get('/eval/latest').then(unwrap) // data: {formatVersion, savedAt, dataset, summary, records, csv} 或 null
 }
 
 // 2026-12-26：/eval/init 为破坏性操作，后端要求管理员 + confirm=true，前端 runEval 已弹二次确认
 export function evalInit() {
-  return http.get('/eval/init', { params: { confirm: true } }).then(unwrap) // 清空 A/B 两库并灌入同一份测试文档
+  return http.get('/eval/init', { params: { confirm: true } }).then(unwrap) // 清空 A/B 两库与缓存，灌入 8 篇评测文档
 }
 
 export function evalRun() {
-  // 6 题 × A/B 两条链路，本地 Ollama 可能较慢，单独放宽超时
-  return http.get('/eval/run', { timeout: 600000 }).then(unwrap) // data: {csv, summary, records}
+  // 40 题 × A/B 两条链路（本地 Ollama + 远程 LLM 可能较慢），超时放宽到 30 分钟
+  return http.get('/eval/run', { timeout: 1800000 }).then(unwrap) // data: {formatVersion, dataset, csv, summary, records}
 }
 
 // ---------- 智能助手（2026-12-23 新增）：库内 RAG + 库外 AI 兜底 ----------

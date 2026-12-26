@@ -134,6 +134,8 @@ public class QdrantBClient {
                     Map<String, Object> hit = new HashMap<>();
                     hit.put("content", content);
                     hit.put("score", score);
+                    // 2026-12-26：评测用，按 docKey 计算 Recall@3（没有时为空串）
+                    hit.put("docKey", item.path("payload").path("docKey").asText(""));
                     hits.add(hit);
                 }
             }

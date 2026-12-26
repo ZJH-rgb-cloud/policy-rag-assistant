@@ -215,41 +215,100 @@ async function refreshDocs() {
   }
 }
 
-// ---------- A/B 评测可视化（2026-12-17 新增） ----------
-const evalData = ref(null)     // /eval/latest 返回：{savedAt, summary, records, csv}
+// ---------- A/B 评测可视化（2026-12-26 评测重建：40 题新口径） ----------
+// /eval/latest 新结构：{formatVersion:2, savedAt, dataset, summary:{lineA,lineB,comparison}, records, csv}
+const evalData = ref(null)
 const evalLoading = ref(false)
 const evalRunning = ref(false)
 const evalStatus = ref('')
 const evalOpen = ref(null)     // 当前展开答案对比的题目索引
 
-// 后端 Jackson 输出字段名大小写可能不同（asearchMs / aSearchMs），统一取值
-function pickKey(obj, keys) {
-  for (const k of keys) {
-    if (obj[k] !== undefined && obj[k] !== null) return obj[k]
-  }
-  return null
+// 旧版（6 题人工打分，formatVersion<2 或没有 summary.lineA）只提示重跑，不混入新表格
+const evalLegacy = computed(() => {
+  const d = evalData.value
+  return !!d && (d.formatVersion !== 2 || !d.summary || !d.summary.lineA)
+})
+const evalSummary = computed(() => (evalLegacy.value ? null : (evalData.value?.summary || null)))
+const evalLineA = computed(() => evalSummary.value?.lineA || {})
+const evalLineB = computed(() => evalSummary.value?.lineB || {})
+const evalCmp = computed(() => evalSummary.value?.comparison || {})
+const evalDataset = computed(() => evalData.value?.dataset || null)
+
+function numOf(v) {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
 }
-function numOf(obj, keys) {
-  const v = pickKey(obj, keys)
-  return typeof v === 'number' ? v : (Number(v) || 0)
+function asNum(obj, key) {
+  return obj && obj[key] !== undefined && obj[key] !== null ? numOf(obj[key]) : null
+}
+function pct(v) {
+  const n = numOf(v)
+  if (n === null) return '—'
+  return (Math.round(n * 1000) / 10) + '%'
+}
+function msText(v) {
+  const n = numOf(v)
+  return n === null ? '—' : `${n}ms`
+}
+function ratioText(v) {
+  const n = numOf(v)
+  return n === null ? '—' : n.toFixed(2) + '×'
+}
+function deltaPct(v) {
+  const n = numOf(v)
+  if (n === null) return '—'
+  const d = Math.round(n * 1000) / 10
+  return (d > 0 ? '+' : '') + d + ' 个百分点'
+}
+function deltaMs(v) {
+  const n = numOf(v)
+  if (n === null) return '—'
+  return (n > 0 ? '+' : '') + n + 'ms'
+}
+function docLabel(key) {
+  const docs = evalDataset.value?.documents || []
+  const hit = docs.find((d) => d && d.key === key)
+  return hit ? hit.name : key
 }
 
 const evalRows = computed(() => {
+  if (evalLegacy.value) return []
   const list = evalData.value?.records || []
   return list.map((r, i) => {
-    const aS = numOf(r, ['asearchMs', 'aSearchMs', 'ASearchMs'])
-    const aG = numOf(r, ['agenMs', 'aGenMs', 'AGenMs'])
-    const aT = numOf(r, ['atotalMs', 'aTotalMs', 'ATotalMs'])
-    const bS = numOf(r, ['bsearchMs', 'bSearchMs', 'BSearchMs'])
-    const bG = numOf(r, ['bgenMs', 'bGenMs', 'BGenMs'])
-    const bT = numOf(r, ['btotalMs', 'bTotalMs', 'BTotalMs'])
+    const answerable = r.answerable !== false
     return {
       idx: i,
+      id: r.id || `Q${i + 1}`,
+      category: r.category || '',
+      answerable,
       question: r.question || '',
-      aS, aG, aT, bS, bG, bT,
-      aAnswer: pickKey(r, ['aanswer', 'aAnswer', 'AAnswer']) || '',
-      bAnswer: pickKey(r, ['banswer', 'bAnswer', 'BAnswer']) || '',
-      faster: aT === bT ? 'T' : (aT < bT ? 'A' : 'B')
+      expectedDocs: r.expectedDocs || [],
+      referenceAnswer: r.referenceAnswer || '',
+      a: {
+        search: numOf(r.aSearchMs) ?? 0,
+        gen: numOf(r.aGenMs) ?? 0,
+        total: numOf(r.aTotalMs) ?? 0,
+        answer: r.aAnswer || '',
+        recalled: (r.aRetrievedDocs || []).filter(Boolean),
+        recall: answerable ? asNum(r, 'aRecallAt3') : null,
+        coverage: answerable ? asNum(r, 'aFactCoverage') : null,
+        refused: r.aRefused === true,
+        correct: r.aCorrect === true,
+        error: r.aError || ''
+      },
+      b: {
+        search: numOf(r.bSearchMs) ?? 0,
+        gen: numOf(r.bGenMs) ?? 0,
+        total: numOf(r.bTotalMs) ?? 0,
+        answer: r.bAnswer || '',
+        recalled: (r.bRetrievedDocs || []).filter(Boolean),
+        recall: answerable ? asNum(r, 'bRecallAt3') : null,
+        coverage: answerable ? asNum(r, 'bFactCoverage') : null,
+        refused: r.bRefused === true,
+        correct: r.bCorrect === true,
+        error: r.bError || ''
+      }
     }
   })
 })
@@ -257,31 +316,7 @@ const evalRows = computed(() => {
 const evalMaxMs = computed(() => {
   const rows = evalRows.value
   if (!rows.length) return 1
-  return Math.max(1, ...rows.flatMap((r) => [r.aT, r.bT]))
-})
-
-const evalAvg = computed(() => {
-  const rows = evalRows.value
-  if (!rows.length) return null
-  const n = rows.length
-  const avg = (f) => Math.round(rows.reduce((s, r) => s + f(r), 0) / n)
-  const aT = avg((r) => r.aT)
-  const bT = avg((r) => r.bT)
-  let diffText = '—'
-  if (aT > 0 && bT > 0) {
-    diffText = bT >= aT
-      ? `B 线平均耗时是 A 线的 ${(bT / aT).toFixed(2)} 倍`
-      : `A 线平均耗时是 B 线的 ${(aT / bT).toFixed(2)} 倍`
-  }
-  return {
-    n,
-    aS: avg((r) => r.aS), aG: avg((r) => r.aG), aT,
-    bS: avg((r) => r.bS), bG: avg((r) => r.bG), bT,
-    ratio: aT > 0 ? (bT / aT).toFixed(2) : '—',
-    diffText,
-    aWin: rows.filter((r) => r.aT < r.bT).length,
-    bWin: rows.filter((r) => r.bT < r.aT).length
-  }
+  return Math.max(1, ...rows.flatMap((r) => [r.a.total, r.b.total]))
 })
 
 async function loadEvalLatest(silent = false) {
@@ -291,9 +326,13 @@ async function loadEvalLatest(silent = false) {
     const data = await evalLatest()
     evalData.value = data || null
     if (!silent) {
-      evalStatus.value = data
-        ? `已加载最近一次评估结果（${data.savedAt || '时间未知'}）`
-        : '暂无评估结果，点击「重新跑评估」生成'
+      if (!data) {
+        evalStatus.value = '暂无评估结果，请管理员点击「重新跑评估」'
+      } else if (evalLegacy.value) {
+        evalStatus.value = `读取到旧版 6 题人工口径结果（formatVersion=${data.formatVersion ?? 1}），请管理员点击「重新跑评估」按新口径重跑`
+      } else {
+        evalStatus.value = `已加载最近一次评估结果（${data.savedAt || '时间未知'}）`
+      }
     }
   } catch (e) {
     if (!silent) evalStatus.value = '读取评估结果失败：' + (e.response?.data?.msg || e.message)
@@ -305,15 +344,15 @@ async function loadEvalLatest(silent = false) {
 async function runEval() {
   if (evalRunning.value) return
   const ok = window.confirm(
-    '将先清空两条线路的向量库并灌入同一份测试文档（TEST_DOC），再对 6 个固定问题各跑 A/B 两条链路，约 1 分钟，会消耗硅基流动额度。仅管理员账号可操作，继续？'
+    '将先清空两条线路的向量库与旧问答缓存，灌入 8 篇评测文档（A/B 同一份语料），再对 40 道题各跑 A/B 两条链路（32 可答 + 8 应拒答），约需 5~15 分钟，会消耗硅基流动额度并占用本地 Ollama。仅管理员账号可操作，继续？'
   )
   if (!ok) return
   evalRunning.value = true
   evalOpen.value = null
-  evalStatus.value = '① 重置测试库（清空 A/B 向量库并灌入测试文档）…'
+  evalStatus.value = '① 重置评测语料：清空 A/B 向量库与缓存，灌入 8 篇评测文档…'
   try {
     await evalInit()
-    evalStatus.value = '② 正在评估 6 个问题 × A/B 两条链路，请稍候…'
+    evalStatus.value = '② 正在评估 40 道题 × A/B 两条链路（冷启动 + 热缓存复测），请耐心等待…'
     await evalRun()
     evalStatus.value = '③ 评估完成，读取结果中…'
     // 注意：此时 evalRunning 仍为 true，不能走 loadEvalLatest（它有运行中保护会直接返回），这里直接取
@@ -723,15 +762,16 @@ onBeforeUnmount(() => {
         </section>
       </main>
 
-      <!-- ===== A/B 双链路评测可视化（2026-12-17 新增） ===== -->
+      <!-- ===== A/B 双链路评测可视化（2026-12-26 评测重建：40 题新口径） ===== -->
       <section class="panel eval-panel">
         <div class="eval-head">
           <div>
             <h2>A/B 双链路评测对比</h2>
-            <p class="hint">同一测试文档 + 6 个固定问题；检索 = 问题向量化 + Qdrant top3 召回，生成 = 大模型输出答案</p>
+            <p class="hint">同一份评测语料（8 篇文档）灌入 A/B 两库 → 40 道题（32 可答 + 8 应拒答）；检索 = 问题向量化 + Qdrant top3，答案按关键要点自动判定，延迟仅统计成功样本</p>
           </div>
           <div class="eval-actions">
             <span class="eval-time" v-if="evalData && evalData.savedAt">数据时间：{{ evalData.savedAt }}</span>
+            <span class="eval-admin-note">跑批仅管理员</span>
             <button class="ghost-btn" :disabled="evalLoading || evalRunning" @click="loadEvalLatest()">
               {{ evalLoading ? '读取中…' : '刷新数据' }}
             </button>
@@ -742,92 +782,202 @@ onBeforeUnmount(() => {
         </div>
         <p class="eval-status" v-if="evalStatus">{{ evalStatus }}</p>
 
-        <template v-if="evalRows.length && evalAvg">
+        <!-- 旧版 6 题人工口径：不和新口径混算，提示重跑 -->
+        <div v-if="evalLegacy" class="eval-empty">
+          当前结果文件是旧版 6 题人工打分口径（formatVersion={{ evalData.formatVersion ?? 1 }}，不含 Recall@3 / 拒答率 / P95）。
+          请管理员点击「重新跑评估」按新口径（40 题：32 可答 + 8 应拒答）重跑后再查看。
+        </div>
+
+        <template v-else-if="evalRows.length && evalSummary">
+          <div class="eval-dataset-line">
+            <span>评测集：{{ evalDataset?.name || '政策问答 RAG A/B 评测集' }}（v{{ evalDataset?.version || '1.0' }}）</span>
+            <span>题目：{{ evalDataset?.questionCount }} 道 = 可答 {{ evalDataset?.answerableCount }} + 应拒答 {{ evalDataset?.unanswerableCount }}</span>
+            <span>语料：{{ evalDataset?.documentCount }} 篇（A/B 同一份）</span>
+          </div>
+
           <!-- 指标卡片 -->
           <div class="eval-kpis">
             <div class="kpi kpi-a">
               <span class="kpi-label">线路 A · 硅基流动（远程）</span>
-              <span class="kpi-value">{{ evalAvg.aT }}<i>ms</i></span>
-              <span class="kpi-sub">平均总耗时 = 检索 {{ evalAvg.aS }}ms + 生成 {{ evalAvg.aG }}ms</span>
+              <span class="kpi-value">{{ pct(evalLineA.answerAccuracy) }}<i>答案正确率</i></span>
+              <span class="kpi-sub">Recall@3 {{ pct(evalLineA.recallAt3) }} · 应拒答拒答率 {{ pct(evalLineA.refusalRate) }} · 可答误拒 {{ pct(evalLineA.falseRefusalRate) }}</span>
             </div>
             <div class="kpi kpi-b">
               <span class="kpi-label">线路 B · Ollama（本地）</span>
-              <span class="kpi-value">{{ evalAvg.bT }}<i>ms</i></span>
-              <span class="kpi-sub">平均总耗时 = 检索 {{ evalAvg.bS }}ms + 生成 {{ evalAvg.bG }}ms</span>
+              <span class="kpi-value">{{ pct(evalLineB.answerAccuracy) }}<i>答案正确率</i></span>
+              <span class="kpi-sub">Recall@3 {{ pct(evalLineB.recallAt3) }} · 应拒答拒答率 {{ pct(evalLineB.refusalRate) }} · 可答误拒 {{ pct(evalLineB.falseRefusalRate) }}</span>
             </div>
             <div class="kpi kpi-diff">
-              <span class="kpi-label">速度对比（B ÷ A）</span>
-              <span class="kpi-value">{{ evalAvg.ratio }}<i>倍</i></span>
-              <span class="kpi-sub">{{ evalAvg.diffText }}</span>
+              <span class="kpi-label">延迟 P50（成功样本）</span>
+              <span class="kpi-value">{{ msText(evalLineA.p50TotalMs) }}<i>A 线</i></span>
+              <span class="kpi-sub">A P95 {{ msText(evalLineA.p95TotalMs) }} · B P50 {{ msText(evalLineB.p50TotalMs) }} / P95 {{ msText(evalLineB.p95TotalMs) }}</span>
             </div>
             <div class="kpi">
-              <span class="kpi-label">问题数 / 更快一方</span>
-              <span class="kpi-value">{{ evalAvg.n }}<i>题</i></span>
-              <span class="kpi-sub">A 更快 {{ evalAvg.aWin }} 题 · B 更快 {{ evalAvg.bWin }} 题</span>
+              <span class="kpi-label">热缓存命中率（冷跑后复测）</span>
+              <span class="kpi-value">{{ pct(evalLineA.warmCacheHitRate) }}<i>A 线</i></span>
+              <span class="kpi-sub">B 线 {{ pct(evalLineB.warmCacheHitRate) }} · 评测前已清缓存（冷命中 {{ pct(evalLineA.coldCacheHitRate) }} / {{ pct(evalLineB.coldCacheHitRate) }}）</span>
             </div>
           </div>
 
-          <!-- 耗时条形图（纯 CSS 堆叠条：浅色=检索，深色=生成） -->
-          <div class="eval-chart">
-            <div class="chart-legend">
-              <span><i class="lg lg-a-s"></i>线路 A 检索</span>
-              <span><i class="lg lg-a-g"></i>线路 A 生成</span>
-              <span><i class="lg lg-b-s"></i>线路 B 检索</span>
-              <span><i class="lg lg-b-g"></i>线路 B 生成</span>
-              <span class="chart-note">条长 = 耗时，鼠标悬停看数值</span>
-            </div>
-            <div class="chart-row" v-for="r in evalRows" :key="'c' + r.idx">
-              <div class="chart-q">{{ r.question }}</div>
-              <div class="chart-bars">
-                <div class="bar-line">
-                  <div
-                    class="bar"
-                    :title="`线路 A：检索 ${r.aS}ms + 生成 ${r.aG}ms = ${r.aT}ms`"
-                    :style="{ width: (r.aT / evalMaxMs * 100) + '%' }"
-                  >
-                    <span class="seg seg-a-s" :style="{ width: (r.aT ? r.aS / r.aT * 100 : 0) + '%' }"></span>
-                    <span class="seg seg-a-g" :style="{ width: (r.aT ? r.aG / r.aT * 100 : 0) + '%' }"></span>
-                  </div>
-                  <span class="bar-val">A {{ r.aT }}ms</span>
-                </div>
-                <div class="bar-line">
-                  <div
-                    class="bar"
-                    :title="`线路 B：检索 ${r.bS}ms + 生成 ${r.bG}ms = ${r.bT}ms`"
-                    :style="{ width: (r.bT / evalMaxMs * 100) + '%' }"
-                  >
-                    <span class="seg seg-b-s" :style="{ width: (r.bT ? r.bS / r.bT * 100 : 0) + '%' }"></span>
-                    <span class="seg seg-b-g" :style="{ width: (r.bT ? r.bG / r.bT * 100 : 0) + '%' }"></span>
-                  </div>
-                  <span class="bar-val">B {{ r.bT }}ms</span>
-                </div>
+          <!-- 指标对比表：一眼看清两线差异与口径 -->
+          <table class="eval-metrics">
+            <thead>
+              <tr>
+                <th>指标</th>
+                <th class="col-a">线路 A（远程）</th>
+                <th class="col-b">线路 B（本地）</th>
+                <th>口径说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="strong">Recall@3</td>
+                <td>{{ pct(evalLineA.recallAt3) }}</td>
+                <td>{{ pct(evalLineB.recallAt3) }}</td>
+                <td>32 道可答题中，期望文档出现在检索 top3 的比例</td>
+              </tr>
+              <tr>
+                <td class="strong">答案正确率</td>
+                <td>{{ pct(evalLineA.answerAccuracy) }}</td>
+                <td>{{ pct(evalLineB.answerAccuracy) }}</td>
+                <td>可答题：未拒答且关键要点全部命中</td>
+              </tr>
+              <tr>
+                <td class="strong">要点覆盖率</td>
+                <td>{{ pct(evalLineA.factCoverage) }}</td>
+                <td>{{ pct(evalLineB.factCoverage) }}</td>
+                <td>可答题各关键要点组命中率的平均值（部分命中也会计入）</td>
+              </tr>
+              <tr>
+                <td class="strong">正确拒答率</td>
+                <td>{{ pct(evalLineA.refusalRate) }}</td>
+                <td>{{ pct(evalLineB.refusalRate) }}</td>
+                <td>8 道库外题中，模型明确拒答（不编造）的比例</td>
+              </tr>
+              <tr>
+                <td class="strong">可答题误拒率</td>
+                <td>{{ pct(evalLineA.falseRefusalRate) }}</td>
+                <td>{{ pct(evalLineB.falseRefusalRate) }}</td>
+                <td>库内可答题被误拒答的比例（越低越好）</td>
+              </tr>
+              <tr>
+                <td class="strong">综合正确率</td>
+                <td>{{ pct(evalLineA.overallAccuracy) }}</td>
+                <td>{{ pct(evalLineB.overallAccuracy) }}</td>
+                <td>（可答答对 + 应拒答正确拒答）÷ {{ evalSummary.questionCount }} 题</td>
+              </tr>
+              <tr>
+                <td class="strong">平均总耗时</td>
+                <td>{{ msText(evalLineA.avgTotalMs) }}</td>
+                <td>{{ msText(evalLineB.avgTotalMs) }}</td>
+                <td>A = 检索 {{ msText(evalLineA.avgSearchMs) }} + 生成 {{ msText(evalLineA.avgGenMs) }}；B = 检索 {{ msText(evalLineB.avgSearchMs) }} + 生成 {{ msText(evalLineB.avgGenMs) }}</td>
+              </tr>
+              <tr>
+                <td class="strong">延迟 P50 / P95</td>
+                <td>{{ msText(evalLineA.p50TotalMs) }} / {{ msText(evalLineA.p95TotalMs) }}</td>
+                <td>{{ msText(evalLineB.p50TotalMs) }} / {{ msText(evalLineB.p95TotalMs) }}</td>
+                <td>仅成功样本；最近秩法（nearest-rank）</td>
+              </tr>
+              <tr>
+                <td class="strong">热缓存命中率</td>
+                <td>{{ pct(evalLineA.warmCacheHitRate) }}（均 {{ msText(evalLineA.warmAvgCacheMs) }}）</td>
+                <td>{{ pct(evalLineB.warmCacheHitRate) }}（均 {{ msText(evalLineB.warmAvgCacheMs) }}）</td>
+                <td>冷跑后写缓存，再同题读回；不代表线上自然命中率</td>
+              </tr>
+              <tr>
+                <td class="strong">错误数</td>
+                <td>{{ evalLineA.errorCount }} / {{ evalSummary.questionCount }}</td>
+                <td>{{ evalLineB.errorCount }} / {{ evalSummary.questionCount }}</td>
+                <td>外部接口失败条数（错误样本不计入延迟，但按答错计入正确率）</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <p class="eval-compare">
+            综合对比：B 线平均总耗时为 A 线的 {{ ratioText(evalCmp.latencyRatioBOverA) }}；
+            正确率差（B − A）{{ deltaPct(evalCmp.accuracyDelta) }}，
+            Recall@3 差 {{ deltaPct(evalCmp.recallDelta) }}，
+            正确拒答率差 {{ deltaPct(evalCmp.refusalDelta) }}，
+            P95 差 {{ deltaMs(evalCmp.p95DeltaMs) }}。
+          </p>
+
+          <!-- 逐题耗时条形图（默认折叠，40 行不占满页面） -->
+          <details class="eval-details">
+            <summary>逐题耗时条形图（{{ evalRows.length }} 题；浅色 = 检索，深色 = 生成）</summary>
+            <div class="eval-chart">
+              <div class="chart-legend">
+                <span><i class="lg lg-a-s"></i>线路 A 检索</span>
+                <span><i class="lg lg-a-g"></i>线路 A 生成</span>
+                <span><i class="lg lg-b-s"></i>线路 B 检索</span>
+                <span><i class="lg lg-b-g"></i>线路 B 生成</span>
+                <span class="chart-note">条长 = 总耗时，鼠标悬停看数值</span>
               </div>
-              <span :class="['win-tag', r.faster === 'A' ? 'win-a' : (r.faster === 'B' ? 'win-b' : 'win-t')]">
-                {{ r.faster === 'A' ? 'A 更快' : (r.faster === 'B' ? 'B 更快' : '持平') }}
-              </span>
+              <div class="chart-row" v-for="r in evalRows" :key="'c' + r.idx">
+                <div class="chart-q">{{ r.id }} · {{ r.question }}</div>
+                <div class="chart-bars">
+                  <div class="bar-line">
+                    <div
+                      class="bar"
+                      :title="`线路 A：检索 ${r.a.search}ms + 生成 ${r.a.gen}ms = ${r.a.total}ms`"
+                      :style="{ width: (r.a.total / evalMaxMs * 100) + '%' }"
+                    >
+                      <span class="seg seg-a-s" :style="{ width: (r.a.total ? r.a.search / r.a.total * 100 : 0) + '%' }"></span>
+                      <span class="seg seg-a-g" :style="{ width: (r.a.total ? r.a.gen / r.a.total * 100 : 0) + '%' }"></span>
+                    </div>
+                    <span class="bar-val">A {{ r.a.total }}ms</span>
+                  </div>
+                  <div class="bar-line">
+                    <div
+                      class="bar"
+                      :title="`线路 B：检索 ${r.b.search}ms + 生成 ${r.b.gen}ms = ${r.b.total}ms`"
+                      :style="{ width: (r.b.total / evalMaxMs * 100) + '%' }"
+                    >
+                      <span class="seg seg-b-s" :style="{ width: (r.b.total ? r.b.search / r.b.total * 100 : 0) + '%' }"></span>
+                      <span class="seg seg-b-g" :style="{ width: (r.b.total ? r.b.gen / r.b.total * 100 : 0) + '%' }"></span>
+                    </div>
+                    <span class="bar-val">B {{ r.b.total }}ms</span>
+                  </div>
+                </div>
+                <span :class="['win-tag', r.a.total === r.b.total ? 'win-t' : (r.a.total < r.b.total ? 'win-a' : 'win-b')]">
+                  {{ r.a.total === r.b.total ? '持平' : (r.a.total < r.b.total ? 'A 更快' : 'B 更快') }}
+                </span>
+              </div>
             </div>
-          </div>
+          </details>
 
-          <!-- 明细表 -->
+          <!-- 逐题明细表 -->
           <table class="eval-table">
             <thead>
               <tr>
+                <th>题号 / 分类</th>
                 <th>问题</th>
-                <th>A 检索</th><th>A 生成</th><th>A 总计</th>
-                <th>B 检索</th><th>B 生成</th><th>B 总计</th>
+                <th>类型</th>
+                <th>Recall@3<br>A / B</th>
+                <th>判定 A</th>
+                <th>判定 B</th>
+                <th>A 总计</th>
+                <th>B 总计</th>
                 <th>答案</th>
               </tr>
             </thead>
             <tbody>
               <template v-for="r in evalRows" :key="'t' + r.idx">
                 <tr>
+                  <td><span class="q-id">{{ r.id }}</span><br><span class="q-cat">{{ r.category }}</span></td>
                   <td class="q-cell">{{ r.question }}</td>
-                  <td>{{ r.aS }}ms</td>
-                  <td>{{ r.aG }}ms</td>
-                  <td class="strong">{{ r.aT }}ms</td>
-                  <td>{{ r.bS }}ms</td>
-                  <td>{{ r.bG }}ms</td>
-                  <td class="strong">{{ r.bT }}ms</td>
+                  <td>
+                    <span :class="['type-tag', r.answerable ? 'tag-ans' : 'tag-refuse']">
+                      {{ r.answerable ? '可答' : '应拒答' }}
+                    </span>
+                  </td>
+                  <td>
+                    <template v-if="r.answerable">{{ pct(r.a.recall) }} / {{ pct(r.b.recall) }}</template>
+                    <template v-else>—</template>
+                  </td>
+                  <td><span :class="['judge', r.a.correct ? 'ok' : 'bad']">{{ r.a.correct ? '正确' : '错误' }}</span></td>
+                  <td><span :class="['judge', r.b.correct ? 'ok' : 'bad']">{{ r.b.correct ? '正确' : '错误' }}</span></td>
+                  <td>{{ r.a.total }}ms</td>
+                  <td>{{ r.b.total }}ms</td>
                   <td>
                     <button class="link-btn" @click="toggleEvalRow(r.idx)">
                       {{ evalOpen === r.idx ? '收起答案' : '对比答案' }}
@@ -835,15 +985,29 @@ onBeforeUnmount(() => {
                   </td>
                 </tr>
                 <tr v-if="evalOpen === r.idx" class="answer-row">
-                  <td colspan="8">
+                  <td colspan="9">
+                    <p class="eval-ref">
+                      期望文档：{{ r.expectedDocs.length ? r.expectedDocs.map(docLabel).join('、') : '—（应拒答）' }}
+                      <template v-if="r.referenceAnswer">　｜　参考答案：{{ r.referenceAnswer }}</template>
+                    </p>
                     <div class="ans-grid">
                       <div class="ans-box ans-a">
-                        <b>线路 A 答案（硅基流动）</b>
-                        <p>{{ r.aAnswer }}</p>
+                        <b>
+                          线路 A · {{ r.a.correct ? '判定正确' : '判定错误' }}
+                          · 召回 {{ r.a.recalled.length ? r.a.recalled.map(docLabel).join('、') : '—' }}
+                          · 要点 {{ pct(r.a.coverage) }} · {{ r.a.refused ? '已拒答' : '未拒答' }} · {{ r.a.total }}ms
+                        </b>
+                        <p v-if="!r.a.error">{{ r.a.answer || '（无输出）' }}</p>
+                        <p v-else class="ans-err">调用失败：{{ r.a.error }}</p>
                       </div>
                       <div class="ans-box ans-b">
-                        <b>线路 B 答案（Ollama 本地）</b>
-                        <p>{{ r.bAnswer }}</p>
+                        <b>
+                          线路 B · {{ r.b.correct ? '判定正确' : '判定错误' }}
+                          · 召回 {{ r.b.recalled.length ? r.b.recalled.map(docLabel).join('、') : '—' }}
+                          · 要点 {{ pct(r.b.coverage) }} · {{ r.b.refused ? '已拒答' : '未拒答' }} · {{ r.b.total }}ms
+                        </b>
+                        <p v-if="!r.b.error">{{ r.b.answer || '（无输出）' }}</p>
+                        <p v-else class="ans-err">调用失败：{{ r.b.error }}</p>
                       </div>
                     </div>
                   </td>
@@ -851,10 +1015,13 @@ onBeforeUnmount(() => {
               </template>
             </tbody>
           </table>
-          <p class="eval-foot">CSV 已导出到后端目录：{{ evalData.csv || 'rag_eval_result.csv' }}（aScore / bScore 两列留空，可后续人工打 0–5 分）</p>
+          <p class="eval-foot">
+            CSV 已导出到后端目录：{{ evalData.csv || 'rag_eval_result.csv' }}
+            （aCorrect / bCorrect 等为自动判定；aScore / bScore 两列留空，供人工抽检打分；延迟只统计成功样本）
+          </p>
         </template>
         <div v-else class="eval-empty">
-          还没有评估结果。点击右上角「重新跑评估」生成（约 1 分钟，会重置两条线路的演示向量库）。
+          还没有评估结果。请管理员点击右上角「重新跑评估」生成（约 5~15 分钟，会重置两条线路的评测向量库与缓存）。
         </div>
       </section>
       </template>
@@ -1053,6 +1220,28 @@ button.primary:disabled { background: #d8b4ba; cursor: not-allowed; }
 .eval-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 .eval-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .eval-time { font-size: 12px; color: #9a7a7a; }
+.eval-admin-note { font-size: 11px; color: #7a1420; background: #FDF3F1; border: 1px solid #f0dcdc; border-radius: 8px; padding: 4px 8px; }
+.eval-dataset-line { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: #FFF9F7; border: 1px solid #f0dcdc; font-size: 12px; color: #7a1420; }
+.eval-metrics { width: 100%; margin-top: 14px; border-collapse: collapse; font-size: 12px; color: #4a3232; }
+.eval-metrics th { text-align: left; padding: 8px 6px; color: #7a1420; font-weight: 600; border-bottom: 2px solid #f0dcdc; white-space: nowrap; }
+.eval-metrics td { padding: 8px 6px; border-bottom: 1px solid #f7e9e7; vertical-align: top; line-height: 1.6; }
+.eval-metrics td.strong { font-weight: 700; color: #2b1b1b; white-space: nowrap; }
+.eval-metrics .col-a { color: #A00E24; }
+.eval-metrics .col-b { color: #8a5a06; }
+.eval-compare { margin: 12px 0 0; font-size: 12px; color: #7a1420; line-height: 1.8; }
+.eval-details { margin-top: 16px; border: 1px solid #f0dcdc; border-radius: 12px; background: #FFFDFC; padding: 10px 14px; }
+.eval-details summary { cursor: pointer; font-size: 12px; color: #7a1420; font-weight: 600; }
+.eval-details .eval-chart { margin-top: 10px; border: none; padding: 0; background: transparent; }
+.q-id { font-size: 11px; font-weight: 700; color: #A00E24; }
+.q-cat { font-size: 10px; color: #9a7a7a; white-space: nowrap; }
+.type-tag { display: inline-block; padding: 1px 7px; border-radius: 8px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.tag-ans { background: #FDE7EA; color: #A00E24; }
+.tag-refuse { background: #F7ECCF; color: #7a4a06; }
+.judge { font-size: 12px; font-weight: 700; white-space: nowrap; }
+.judge.ok { color: #1a7f37; }
+.judge.bad { color: #C8102E; }
+.eval-ref { margin: 0 0 8px; font-size: 11px; line-height: 1.7; color: #8a6a6a; }
+.ans-box p.ans-err { color: #C8102E; font-size: 12px; }
 .ghost-btn { padding: 8px 14px; border-radius: 8px; border: 1px solid #e6c9c9; background: #fff; color: #7a1420; font-size: 13px; cursor: pointer; }
 .ghost-btn:hover { background: #FDF3F1; }
 .ghost-btn:disabled { opacity: .55; cursor: not-allowed; }

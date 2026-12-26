@@ -19,7 +19,7 @@
 | 会话管理 | 历史会话列表、切换加载、删除会话、新建会话（只操作当前登录用户自己的会话） | `GET /api/assistant/sessions`、`DELETE /api/assistant/sessions/{id}`；userId 取自 JWT 不信任前端；前端逐字打字机展示（仅展示层） |
 | Redis 问答缓存 | 仅本地 RAG 问答结果缓存 30 分钟，命中直接返回 | key = `rag:cache:线路:mode:问题哈希`；联网结果与模型直答**不缓存**；Redis 不可用时自动降级直连 |
 | 登录鉴权 | 注册 / 登录 / 退出，PBKDF2 加盐哈希存储密码，JWT（HS256）2 小时有效；USER / ADMIN 两种角色（首个注册用户自动为管理员） | `AuthInterceptor` 拦截 `/api/**`、`/rag/**`、`/eval/**`（排除登录注册与健康检查）；会话按 `user_id` 隔离；`/eval/init`、`/eval/run`、`/eval/summary` 仅 ADMIN，且 `init` 还需 `confirm=true` 与前端二次确认；401 自动退回登录页 |
-| A/B 评测与可视化 | 固定 6 题对两条线路分别跑批，拆分检索/生成耗时，结果写 CSV 与 JSON 供页面展示 | `/eval/init` 需管理员 + 二次确认，清空同一份测试文档保证公平；`/eval/run` 仅管理员；`/eval/latest` 登录后可读；前端堆叠条形图 + 明细表 + 答案并排 |
+| A/B 评测与可视化 | 40 题受控评测集（32 可答 + 8 库外应拒答，8 篇文档），自动判分 Recall@3 / 正确率 / 拒答率 / P95 / 缓存命中率，导出 CSV/JSON 供页面展示 | 评测集 `eval/eval-dataset.json` + `EvalScorer` 可解释规则判分；A/B 灌同一份语料；`/eval/init` 需管理员 + `confirm=true`，`/eval/run`、`/eval/summary` 仅 ADMIN；`/eval/latest` 只读；面板含指标卡片、指标对比表、逐题耗时条形图、逐题判定与答案对比 |
 | 工程化 | 统一返回结构、全局异常处理、参数校验、角色鉴权、外部调用超时与失败降级 | `GlobalExceptionHandler`（400/403/404/405/415/500 中文原因）、`@Valid`、`ForbiddenException`、`sendAsync().get(timeout)` 硬超时 |
 
 ## 系统架构
@@ -51,7 +51,7 @@
 
 ## 技术栈
 
-- **后端**：Java 21、Spring Boot 3.3.5、Maven、MyBatis（注解 SQL）、MySQL 8.0、Redis 5+、Qdrant 1.x、PDFBox、JUnit 依赖已引入（测试待补）
+- **后端**：Java 21、Spring Boot 3.3.5、Maven、MyBatis（注解 SQL）、MySQL 8.0、Redis 5+、Qdrant 1.x、PDFBox、JUnit 5（单测计划 P0-3 补齐）
 - **模型服务**：硅基流动（`BAAI/bge-m3`、`Qwen/Qwen2.5-7B-Instruct`）、阿里云百炼（`qwen-plus-latest`，原生联网搜索）、Ollama（`nomic-embed-text`、`qwen:7b`，可选）
 - **前端**：Vue 3（`<script setup>`）、Vite 6、axios
 - **鉴权**：PBKDF2 密码哈希 + JWT（HS256）
@@ -65,7 +65,7 @@
 | JDK | 21 | 必需 |
 | Maven | 3.9+ | 必需 |
 | MySQL | 8.0，3306 | 必需 |
-| Redis | 6379（无密码即可） | 必需（不可用时缓存自动降级，不影响问答） |
+| Redis | 6379（无密码即可） | 必需（不可用时缓存自动降级，不影响问答）；仅作缓存，建议 `save ""` 且 `stop-writes-on-bgsave-error no`，避免 RDB 写盘失败导致拒写 |
 | Qdrant | 6333 | 必需（集合首次入库自动创建） |
 | Node.js | 20+ | 前端构建 |
 | Ollama | 11434，模型 `nomic-embed-text`、`qwen:7b` | 仅线路 B 需要 |
@@ -153,9 +153,9 @@ npm run dev
 | POST | `/api/document/upload` | 是 | 线路 A 上传 PDF 并入库 |
 | POST | `/rag/b/ingest`、`/rag/b/chat` | 是 | 线路 B 入库 / 问答 |
 | GET | `/rag/cache/stats`、DELETE `/rag/cache` | 是 | 缓存统计 / 清空 |
-| GET | `/eval/latest`、`/eval/search` | 是（登录） | 最近评测结果 / 单条检索（只读） |
-| GET | `/eval/init?confirm=true` | 是（管理员 + 二次确认） | 重置 A/B 测试库并灌入测试文档（破坏性，必须 `confirm=true`） |
-| GET | `/eval/run`、`/eval/summary` | 是（管理员） | 跑 6 题批量评测 / 同链路仅返回均值 |
+| GET | `/eval/latest`、`/eval/search` | 是（登录） | 最近评测结果（只读）/ 单条检索（只读） |
+| GET | `/eval/init?confirm=true` | 是（管理员 + 二次确认） | 重置 A/B 测试库并灌入 8 篇评测文档（破坏性，必须 `confirm=true`） |
+| GET | `/eval/run`、`/eval/summary` | 是（管理员） | 跑 40 题×A/B 批量评测并导出 CSV/JSON / 同链路仅返回汇总指标 |
 | POST | `/api/assistant/chat` | 是 | 智能助手提问（`sessionId`、`question`、`mode`；记录归属当前用户） |
 | GET | `/api/assistant/sessions`、`/api/assistant/history` | 是 | 当前用户的会话列表 / 会话历史 |
 | DELETE | `/api/assistant/sessions/{sessionId}` | 是 | 删除当前用户的会话（不会影响他人同名会话） |
@@ -173,12 +173,13 @@ policy-rag-assistant
 │       │   ├── common/                 # Result、GlobalExceptionHandler
 │       │   ├── config/                 # 拦截器、WebMvc、各 Properties、SchemaInitializer
 │       │   ├── controller/             # Auth / Document / Chat / Rag / RagB / Eval / Assistant / Test
-│       │   ├── dto/                    # 请求与响应 DTO
+│       │   ├── dto/                    # 请求与响应 DTO（含 EvalDataset / EvalRecord）
 │       │   ├── entity/                 # DocInfo / ChatRecord / SysUser
 │       │   ├── mapper/                 # MyBatis 注解 SQL
-│       │   ├── service/                # RagService / OllamaRagService / CacheService / EvalService / AssistantService / IntentRouter
+│       │   ├── service/                # RagService / OllamaRagService / CacheService / EvalService / EvalScorer / AssistantService / IntentRouter
 │       │   └── util/                   # SiliconFlowClient / OllamaClient / BailianClient / WeatherClient / QdrantClient / JwtUtil / PasswordHasher / TextSplitter ...
-│       └── resources/application.yml   # 敏感项全部为环境变量占位
+│       ├── resources/application.yml   # 敏感项全部为环境变量占位
+│       └── resources/eval/eval-dataset.json  # 40 题评测集（8 篇文档）
 ├── frontend
 │   ├── src/App.vue                     # 政策问答 / 智能助手 / A/B 评测三个视图
 │   ├── src/api.js                      # axios 封装 + token 注入 + 401 处理
@@ -203,19 +204,60 @@ policy-rag-assistant
 | 接口出错时前端只看到 500 白页 | Controller 直接抛 `RuntimeException` | 新增 `@RestControllerAdvice` 统一输出 `{code,msg,data}`，配合 `@Valid` 参数校验 |
 | 普通用户能看到并删除所有人的助手会话 | 会话只按 `session_id` 查询，没记录归属，`/eval/**` 也免登录 | 2026-12-26：`chat_record` 加 `user_id`，所有查询/删除按 JWT 里的 userId 过滤；`/eval/**` 纳入登录，`init/run/summary` 仅 ADMIN，`init` 还要 `confirm=true` + 前端二次确认 |
 | 同机另一个 MySQL 抢占 3306 导致登录失败 | 两个 MySQL 都默认 3306/33060，启动脚本只看端口不认实例 | 学习库 MySQL 改 3307/33070；桌面启动脚本按 `mysqld.exe` 路径判断归属，端口检测改 `findstr /C:":3306 "`（避免匹配 33060） |
+| 评测时热缓存命中率全是 0 | Redis RDB `BGSAVE` 失败后进入 `MISCONF` 状态，拒绝一切写入，`[缓存] Redis 写入失败` 刷屏 | 问答缓存是可丢弃数据：改为不持久化（`save ""`、`stop-writes-on-bgsave-error no`）并重启 Redis；重跑后冷命中 0%、热命中 100% |
+| 首轮评测应拒答题被误判 | 最初用「未提及」等子串匹配，把「没有直接提到」漏判、把正常业务表述误伤 | 改为归一化文本上的正则规则（允许「没有/并未/未 + 明确/直接… + 提及/提供/规定…」等常见语式），并保留 CSV 人工打分列抽检 |
+| 评测判分口径不透明 | 旧版 6 题靠人工打 0/1 分，无法复现，指标也只有平均耗时 | 重建为 40 题评测集 + 规则判分（Recall@3 / 要点覆盖 / 拒答率 / P95 / 冷热缓存），CSV 留人工复核列；`/eval/latest` 只读，旧格式提示重跑 |
 | PDF 解析为空 | 只使用 PDFBox 抽文本，扫描件无文本层 | 已知限制，见下方「局限与改进方向」 |
 
-## 评测结果说明（请如实看待）
+## 评测结果说明（40 题自动评测，2026-12-26 重建）
 
-- 评测脚本 `EvalService` 固定 6 个可从测试文档直接找到答案的问题，对 A/B 两条链路**分别计时**（检索 = 向量化 + Qdrant 召回；生成 = 模型调用）。
-- 页面展示的是**耗时数据**（平均检索、平均生成、平均总耗时等）。答案质量由人工按 0/1 打分后填入 `rag_eval_result.csv`，**不是系统自动判定**。
-- 评测时先执行 `/eval/init` 用同一份测试文档重置两条向量库，以保证公平；注意这会清空当前库中已有文档，生产/演示前需重新入库。
-- 由于 A/B 同时改变了 embedding 模型、生成模型与部署方式，耗时差异不能归因到单一因素；7B 级模型回答本身也会波动，单次结果仅作参考。
+> 一句话：**本套 40 题上 A 线 100%、B 线 82.5%**；但这是 8 篇自建语料 + 规则判分 + 单次运行的结果，只能用于回归观察与论文对比，不代表通用政策问答准确率。
+
+**评测集**：`backend/src/main/resources/eval/eval-dataset.json`（`policy-rag-eval-v1`）
+- 8 篇自建政策文档（每篇 ≤300 字，保证 1 个切片），两线灌入同一份语料；
+- 40 题 = 32 道可答（25 单点事实 + 7 多要点条件）+ 8 道库外应拒答；
+- 每题携带 `expectedDocs`（期望命中的文档 key）与 `requiredFacts`（关键要点组，组内用 `|` 分隔同义表达）。
+
+**判分规则（可解释，不调 LLM 裁判）**：
+- **答案正确**：可答题未判拒答，且所有要点组至少命中一个同义表达；
+- **拒答**：NFKC 归一化（全半角/大小写/空白标点统一）后用 5 条正则识别「无法回答 / 没有提及 / 未明确 / 不得编造」等话术；
+- **Recall@3**：期望文档 key 出现在检索前 3 个文档中的比例；
+- **耗时**：检索 = 问题向量化 + Qdrant top3；生成 = 模型调用；仅统计成功样本；P95 用最近秩法（nearest-rank）；错误样本按答错计；
+- **缓存**：跑批前清空缓存并逐题探测（冷命中应≈0）；答完写缓存；全部跑完后再同题读回比对（热命中）；最后再清一次，避免评测答案污染线上缓存。
+
+**本轮实测**（2026-12-26 17:25，40 题 × A/B，耗时约 431 秒，错误 0）：
+
+| 指标 | 线路 A（硅基流动远程） | 线路 B（Ollama 本地） |
+|---|---|---|
+| Recall@3（32 道可答） | **100%**（32/32） | 93.75%（30/32） |
+| 答案正确率（32 道可答） | **100%**（32/32） | 93.75%（30/32） |
+| 要点覆盖率 | 100% | 93.75% |
+| 正确拒答率（8 道库外题） | **100%**（8/8） | 37.5%（3/8） |
+| 可答题误拒率 | 0% | 0% |
+| 综合正确率（答对 + 正确拒答） | **100%**（40/40） | 82.5%（33/40） |
+| 平均检索耗时 | 1146 ms | 56 ms |
+| 平均生成耗时 | 8252 ms | 1309 ms |
+| 平均总耗时 | 9398 ms | **1365 ms** |
+| 总耗时 P50 / P95 | 6735 ms / 19619 ms | **1094 ms / 2861 ms** |
+| 冷缓存命中率 / 热缓存命中率 | 0% / 100% | 0% / 100% |
+| 错误数 | 0 / 40 | 0 / 40 |
+
+**怎么如实读这些数字**：
+- A 线 100% 只说明在这 8 篇合成文档、40 道题和规则判分口径下，bge-m3 检索 + Qwen2.5-7B-Instruct 能覆盖这组题；**不是通用政策问答准确率**，也不能外推到真实用户的模糊提问。
+- B 线 2 道答错：Q11 没答出「分两年等额发放」（召回对了但答案跑偏）、Q18 把最高 100 万说成 20 万；另有 Q23 top3 未召回 `zscq` 却凭模型记忆答对——所以必须同时看 Recall@3，不能只看答案正确率。
+- 8 道库外题 B 线只拒答对 3 题（Q34/Q35/Q36），其余 5 题给出了编造或猜测性答案（例如编造南山区补贴政策、受理部门、到账时间），说明本地 qwen:7b 的「不知道就说不知道」能力不足；A 线 8 题全部识别为库外并拒答。
+- 延迟：B 线平均总耗时约为 A 线的 **14.5%**（1365ms vs 9398ms），但 A 线走远程 API 抖动大（本轮出现 1 次硅基流动 `/chat/completions` 超时，客户端重试后成功，故 errorCount 仍为 0），P95 达 19.6 秒；B 线本地稳定（P95 2.86 秒）。A/B 同时改变了 embedding、生成模型和部署方式，**不是控制变量实验**。
+- 规则判分有边界：要点同义表达表是人工预设，换述可能漏判；拒答正则可能漏判「通常是…」这类软编造（本轮已按此从严判定）或误伤正常业务表述。CSV 的 `aScore` / `bScore` 两列留空，供人工抽检复核。
+- 样本只有 40 题且为单次运行，Qdrant 与远程 API 抖动会影响重复结果，仅用于课程/毕设横向对比与回归观察，**不能当作论文级 benchmark**。
+
+**评测接口与权限**：`/eval/init`、`/eval/run`、`/eval/summary` 仅 ADMIN；`/eval/init` 还必须 `confirm=true`（前端有二次确认），会清空 A/B 向量库与问答缓存并灌入 8 篇评测文档，**答辩前跑完评测要重新入库演示文档**。`/eval/latest`、`/eval/search` 登录即可、只读。结果落盘为 `rag_eval_last.json`（`formatVersion=2`，旧格式自动标 `legacy` 提示重跑）与 `rag_eval_result.csv`（40 行 32 列，含逐题判定、耗时、答案与人工打分列）。
 
 ## 局限与改进方向
 
-- 无单元测试；计划为 `JwtUtil`、`PasswordHasher`、`IntentRouter`、`TextSplitter`、缓存 key 生成补 JUnit 测试。
-- 评测写操作已限制为 ADMIN（`/eval/init` 还要 `confirm=true`），但当前没有后台用户管理界面与操作审计日志，管理员由 SQL 指定；评测结果仍是共享的单份 `rag_eval_last.json`。
+- 尚无 JUnit 单元测试；下一步（P0-3）为 `JwtUtil`、`PasswordHasher`、`IntentRouter`、`TextSplitter`、`CacheService`、`EvalScorer`、`EvalDataset`、`EvalService.summary` 补约 25 个单测，并加 GitHub Actions（`mvn test` + `npm run build`）。
+- 尚无 `docker-compose` 一键部署（P0-4 计划）；当前按上文手动启动 MySQL / Redis / Qdrant / Ollama / 前后端。
+- 评测仍是 40 题、单次运行、规则判分；后续可多轮重复取均值与方差、按 runId 归档结果、把人工抽检分数回填做一致性分析。
+- 评测写操作已限制为 ADMIN，但当前没有后台用户管理界面与操作审计日志，管理员由 SQL 或「首个注册用户」指定；评测结果仍是共享的单份 `rag_eval_last.json`。
 - 会话已按 `user_id` 隔离（2026-12-26）；但文档库与向量集合仍是全局共享，尚未做按用户/租户的知识库隔离与文档归属。
 - 扫描件 PDF 无文本层，需要 OCR；向量入库尚未做文档去重和增量删除。
 - 本地命中阈值 0.55 是实测经验值，未做大规模标注校准。

@@ -147,6 +147,8 @@ public class QdrantClient {
                     hit.put("score", score);
                     // 2026-12-23：给智能助手展示来源用（纯文本入库没有 docName 时给默认值）
                     hit.put("docName", item.path("payload").path("docName").asText("政策文本片段"));
+                    // 2026-12-26：评测用，按 docKey 计算 Recall@3（普通入库没有 docKey 时为空串）
+                    hit.put("docKey", item.path("payload").path("docKey").asText(""));
                     hits.add(hit);
                 }
             }

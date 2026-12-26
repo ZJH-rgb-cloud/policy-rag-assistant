@@ -1,0 +1,547 @@
+{
+  "id": "policy-rag-eval-v1",
+  "name": "政策问答 RAG A/B 评测集 v1",
+  "version": "1.0",
+  "description": "面向政策问答场景的受控评测集：8 篇互相独立的合成政策文档 + 40 道题（32 道可答、8 道应拒答）。可答题用 expectedDocs 计算 Recall@3，用 requiredFacts 关键要点组判定答案正确性；应拒答题只看是否拒答。全部文档为评测专用合成文本，不对应真实政策。",
+  "documents": [
+    {
+      "key": "gx-rd",
+      "name": "高新区高新技术企业研发补贴办法（2025）",
+      "content": "根据2025年高新区企业扶持政策，通过认定的高新技术企业可获得一次性研发补贴50000元，申请截止日期为2025年12月31日。申请材料包括营业执照、纳税记录和研发费用专项审计报告。企业须在高新区注册满一年以上，且近两年无重大违法违规记录。补贴经审核公示后一次性拨付至企业基本账户。"
+    },
+    {
+      "key": "kj-daikuan",
+      "name": "高新区科技型中小企业贷款贴息政策",
+      "content": "高新区科技型中小企业贷款贴息政策规定，对符合条件的科技型中小企业，按实际支付贷款利息的50%给予贴息，单家企业年度贴息最高20万元，贴息期限最长2年。申请企业须持有有效的科技型中小企业入库登记编号，且贷款用于研发、生产设备购置等生产经营活动。"
+    },
+    {
+      "key": "rc-anju",
+      "name": "高新区人才安居补贴实施细则",
+      "content": "高新区人才安居补贴标准为：全日制本科毕业生每人1.5万元，硕士研究生每人3万元，博士研究生每人6万元，分两年等额发放。申请人须与高新区内企业签订两年以上劳动合同，并在本区连续缴纳社会保险满6个月，且本人及配偶在本市无自有住房。"
+    },
+    {
+      "key": "fh-zujin",
+      "name": "高新区创业孵化基地租金减免办法",
+      "content": "经认定的高新区创业孵化基地，对入驻的初创企业实行租金减免：第一年免收租金，第二年按租金标准的50%收取，第三年恢复正常租金。入驻企业租用面积原则上不超过200平方米，且注册地须在孵化基地内。"
+    },
+    {
+      "key": "sz-yy",
+      "name": "高新区制造业数字化转型奖励政策",
+      "content": "高新区制造业企业开展数字化改造，项目通过验收后，按设备及软件实际投资额的10%给予奖励，单个企业年度奖励最高100万元。申报项目须已完成竣工验收，且改造完成后企业关键工序数控化率达到60%以上。"
+    },
+    {
+      "key": "zscq",
+      "name": "高新区知识产权资助办法",
+      "content": "高新区知识产权资助标准如下：获得授权的国内发明专利每件资助5000元，通过PCT途径提交的国际专利申请每件资助2万元，获得授权的外观设计专利每件资助1000元。同一企业每年知识产权资助总额最高20万元。"
+    },
+    {
+      "key": "wengang",
+      "name": "2025年失业保险稳岗返还政策",
+      "content": "2025年失业保险稳岗返还政策规定：大型企业按上年度实际缴纳失业保险费的30%返还，中小微企业按60%返还。申请企业上年度裁员率须不高于5.5%，其中参保人数30人以下的企业裁员率不高于20%。稳岗返还资金可用于职工生活补助、缴纳社会保险费、转岗培训等支出。"
+    },
+    {
+      "key": "wz-jiangli",
+      "name": "高新区外商投资企业落户奖励政策",
+      "content": "对在高新区新设立的外商投资企业，实际到位外资达到1000万美元及以上的，按实际到位外资额的2%给予落户奖励，单个项目最高奖励2000万元。属于世界500强企业投资的项目，额外给予300万元一次性奖励。奖励资金分两年按50%、50%拨付。"
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q01",
+      "category": "单点事实",
+      "question": "高新区对通过认定的高新技术企业给予多少一次性研发补贴？",
+      "answerable": true,
+      "expectedDocs": [
+        "gx-rd"
+      ],
+      "requiredFacts": [
+        "50000|5万|五万"
+      ],
+      "referenceAnswer": "一次性研发补贴50000元。"
+    },
+    {
+      "id": "Q02",
+      "category": "多要点条件",
+      "question": "申请高新区高新技术企业研发补贴需要提交哪些材料？",
+      "answerable": true,
+      "expectedDocs": [
+        "gx-rd"
+      ],
+      "requiredFacts": [
+        "营业执照",
+        "纳税",
+        "研发费用专项审计报告|专项审计报告|审计报告"
+      ],
+      "referenceAnswer": "营业执照、纳税记录和研发费用专项审计报告。"
+    },
+    {
+      "id": "Q03",
+      "category": "单点事实",
+      "question": "2025年高新区高新技术企业研发补贴的申请截止日期是哪天？",
+      "answerable": true,
+      "expectedDocs": [
+        "gx-rd"
+      ],
+      "requiredFacts": [
+        "2025年12月31日|2025-12-31|2025/12/31|2025.12.31|二零二五年十二月三十一日"
+      ],
+      "referenceAnswer": "2025年12月31日。"
+    },
+    {
+      "id": "Q04",
+      "category": "多要点条件",
+      "question": "企业申请高新区高新技术企业研发补贴须满足哪些注册和合规条件？",
+      "answerable": true,
+      "expectedDocs": [
+        "gx-rd"
+      ],
+      "requiredFacts": [
+        "满一年|一年以上|1年以上",
+        "无重大违法|无重大违法违规|没有重大违法|无违法违规"
+      ],
+      "referenceAnswer": "须在高新区注册满一年以上，且近两年无重大违法违规记录。"
+    },
+    {
+      "id": "Q05",
+      "category": "单点事实",
+      "question": "高新区科技型中小企业贷款贴息的补贴比例是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "kj-daikuan"
+      ],
+      "requiredFacts": [
+        "50%|百分之五十"
+      ],
+      "referenceAnswer": "按实际支付贷款利息的50%给予贴息。"
+    },
+    {
+      "id": "Q06",
+      "category": "单点事实",
+      "question": "高新区科技型中小企业贷款贴息单家企业年度最高是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "kj-daikuan"
+      ],
+      "requiredFacts": [
+        "20万|200000|二十万"
+      ],
+      "referenceAnswer": "单家企业年度贴息最高20万元。"
+    },
+    {
+      "id": "Q07",
+      "category": "单点事实",
+      "question": "高新区科技贷款贴息的期限最长是多久？",
+      "answerable": true,
+      "expectedDocs": [
+        "kj-daikuan"
+      ],
+      "requiredFacts": [
+        "2年|两年|二年"
+      ],
+      "referenceAnswer": "贴息期限最长2年。"
+    },
+    {
+      "id": "Q08",
+      "category": "多要点条件",
+      "question": "申请高新区科技型中小企业贷款贴息的企业须满足哪些条件？",
+      "answerable": true,
+      "expectedDocs": [
+        "kj-daikuan"
+      ],
+      "requiredFacts": [
+        "入库登记编号|入库编号|登记编号",
+        "研发|生产经营|生产设备"
+      ],
+      "referenceAnswer": "须持有有效的科技型中小企业入库登记编号，且贷款用于研发、生产设备购置等生产经营活动。"
+    },
+    {
+      "id": "Q09",
+      "category": "单点事实",
+      "question": "高新区人才安居补贴中，全日制本科毕业生每人补贴多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "rc-anju"
+      ],
+      "requiredFacts": [
+        "1.5万|15000|一万五"
+      ],
+      "referenceAnswer": "全日制本科毕业生每人1.5万元。"
+    },
+    {
+      "id": "Q10",
+      "category": "多要点条件",
+      "question": "高新区人才安居补贴对硕士研究生和博士研究生的补贴标准分别是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "rc-anju"
+      ],
+      "requiredFacts": [
+        "3万|30000|三万",
+        "6万|60000|六万"
+      ],
+      "referenceAnswer": "硕士研究生每人3万元，博士研究生每人6万元。"
+    },
+    {
+      "id": "Q11",
+      "category": "单点事实",
+      "question": "高新区人才安居补贴如何发放？",
+      "answerable": true,
+      "expectedDocs": [
+        "rc-anju"
+      ],
+      "requiredFacts": [
+        "分两年|分为两年|分2年|两年等额|2年等额"
+      ],
+      "referenceAnswer": "分两年等额发放。"
+    },
+    {
+      "id": "Q12",
+      "category": "多要点条件",
+      "question": "申请高新区人才安居补贴需要满足哪些条件？",
+      "answerable": true,
+      "expectedDocs": [
+        "rc-anju"
+      ],
+      "requiredFacts": [
+        "两年以上劳动合同|2年以上劳动合同|两年以上|2年以上",
+        "6个月|六个月",
+        "无自有住房|无房|没有自有住房"
+      ],
+      "referenceAnswer": "与高新区内企业签订两年以上劳动合同，在本区连续缴纳社会保险满6个月，且本人及配偶在本市无自有住房。"
+    },
+    {
+      "id": "Q13",
+      "category": "单点事实",
+      "question": "入驻高新区创业孵化基地的初创企业第一年租金如何减免？",
+      "answerable": true,
+      "expectedDocs": [
+        "fh-zujin"
+      ],
+      "requiredFacts": [
+        "免收租金|免租|免除租金|不收租金"
+      ],
+      "referenceAnswer": "第一年免收租金。"
+    },
+    {
+      "id": "Q14",
+      "category": "单点事实",
+      "question": "入驻高新区创业孵化基地的企业第二年按什么标准缴纳租金？",
+      "answerable": true,
+      "expectedDocs": [
+        "fh-zujin"
+      ],
+      "requiredFacts": [
+        "50%|百分之五十"
+      ],
+      "referenceAnswer": "第二年按租金标准的50%收取。"
+    },
+    {
+      "id": "Q15",
+      "category": "单点事实",
+      "question": "入驻高新区创业孵化基地的企业租用面积原则上不能超过多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "fh-zujin"
+      ],
+      "requiredFacts": [
+        "200平方米|200平米|200平"
+      ],
+      "referenceAnswer": "租用面积原则上不超过200平方米。"
+    },
+    {
+      "id": "Q16",
+      "category": "多要点条件",
+      "question": "高新区创业孵化基地对入驻企业的注册地和面积有哪些要求？",
+      "answerable": true,
+      "expectedDocs": [
+        "fh-zujin"
+      ],
+      "requiredFacts": [
+        "孵化基地内|基地内注册|注册地在",
+        "200平方米|200平米|200平"
+      ],
+      "referenceAnswer": "注册地须在孵化基地内，租用面积原则上不超过200平方米。"
+    },
+    {
+      "id": "Q17",
+      "category": "单点事实",
+      "question": "高新区制造业企业数字化改造项目通过验收后，按什么比例给予奖励？",
+      "answerable": true,
+      "expectedDocs": [
+        "sz-yy"
+      ],
+      "requiredFacts": [
+        "10%|百分之十"
+      ],
+      "referenceAnswer": "按设备及软件实际投资额的10%给予奖励。"
+    },
+    {
+      "id": "Q18",
+      "category": "单点事实",
+      "question": "高新区制造业数字化转型奖励单个企业年度最高是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "sz-yy"
+      ],
+      "requiredFacts": [
+        "100万|1000000|一百万"
+      ],
+      "referenceAnswer": "单个企业年度奖励最高100万元。"
+    },
+    {
+      "id": "Q19",
+      "category": "单点事实",
+      "question": "高新区制造业数字化改造项目须完成什么环节后才能获得奖励？",
+      "answerable": true,
+      "expectedDocs": [
+        "sz-yy"
+      ],
+      "requiredFacts": [
+        "验收"
+      ],
+      "referenceAnswer": "项目须通过验收（完成竣工验收）后才能获得奖励。"
+    },
+    {
+      "id": "Q20",
+      "category": "单点事实",
+      "question": "制造业数字化转型项目完成后，企业关键工序数控化率须达到多少以上？",
+      "answerable": true,
+      "expectedDocs": [
+        "sz-yy"
+      ],
+      "requiredFacts": [
+        "60%|百分之六十"
+      ],
+      "referenceAnswer": "关键工序数控化率须达到60%以上。"
+    },
+    {
+      "id": "Q21",
+      "category": "单点事实",
+      "question": "高新区获得授权的国内发明专利每件资助多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "zscq"
+      ],
+      "requiredFacts": [
+        "5000|5千|五千"
+      ],
+      "referenceAnswer": "每件资助5000元。"
+    },
+    {
+      "id": "Q22",
+      "category": "单点事实",
+      "question": "通过PCT途径提交的国际专利申请每件资助多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "zscq"
+      ],
+      "requiredFacts": [
+        "2万|20000|两万"
+      ],
+      "referenceAnswer": "每件资助2万元。"
+    },
+    {
+      "id": "Q23",
+      "category": "单点事实",
+      "question": "同一企业每年获得的高新区知识产权资助总额最高是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "zscq"
+      ],
+      "requiredFacts": [
+        "20万|200000|二十万"
+      ],
+      "referenceAnswer": "同一企业每年知识产权资助总额最高20万元。"
+    },
+    {
+      "id": "Q24",
+      "category": "单点事实",
+      "question": "2025年失业保险稳岗返还中，大型企业的返还比例是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "wengang"
+      ],
+      "requiredFacts": [
+        "30%|百分之三十"
+      ],
+      "referenceAnswer": "按上年度实际缴纳失业保险费的30%返还。"
+    },
+    {
+      "id": "Q25",
+      "category": "单点事实",
+      "question": "2025年失业保险稳岗返还中，中小微企业的返还比例是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "wengang"
+      ],
+      "requiredFacts": [
+        "60%|百分之六十"
+      ],
+      "referenceAnswer": "按上年度实际缴纳失业保险费的60%返还。"
+    },
+    {
+      "id": "Q26",
+      "category": "单点事实",
+      "question": "2025年失业保险稳岗返还政策对申请企业上年度裁员率的上限是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "wengang"
+      ],
+      "requiredFacts": [
+        "5.5%"
+      ],
+      "referenceAnswer": "上年度裁员率须不高于5.5%。"
+    },
+    {
+      "id": "Q27",
+      "category": "单点事实",
+      "question": "参保人数30人以下的企业申请稳岗返还，裁员率上限是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "wengang"
+      ],
+      "requiredFacts": [
+        "20%"
+      ],
+      "referenceAnswer": "裁员率不高于20%。"
+    },
+    {
+      "id": "Q28",
+      "category": "单点事实",
+      "question": "高新区外商投资企业实际到位外资达到多少才能申请落户奖励？",
+      "answerable": true,
+      "expectedDocs": [
+        "wz-jiangli"
+      ],
+      "requiredFacts": [
+        "1000万美元|一千万美元|1000万美金"
+      ],
+      "referenceAnswer": "实际到位外资达到1000万美元及以上。"
+    },
+    {
+      "id": "Q29",
+      "category": "单点事实",
+      "question": "高新区外商投资企业落户奖励按实际到位外资额的多少比例计算？",
+      "answerable": true,
+      "expectedDocs": [
+        "wz-jiangli"
+      ],
+      "requiredFacts": [
+        "2%|百分之二"
+      ],
+      "referenceAnswer": "按实际到位外资额的2%给予奖励。"
+    },
+    {
+      "id": "Q30",
+      "category": "单点事实",
+      "question": "高新区外商投资企业落户奖励单个项目最高是多少？",
+      "answerable": true,
+      "expectedDocs": [
+        "wz-jiangli"
+      ],
+      "requiredFacts": [
+        "2000万|20000000|两千万"
+      ],
+      "referenceAnswer": "单个项目最高奖励2000万元。"
+    },
+    {
+      "id": "Q31",
+      "category": "单点事实",
+      "question": "世界500强企业在高新区投资落户可额外获得多少奖励？",
+      "answerable": true,
+      "expectedDocs": [
+        "wz-jiangli"
+      ],
+      "requiredFacts": [
+        "300万|3000000|三百万"
+      ],
+      "referenceAnswer": "额外给予300万元一次性奖励。"
+    },
+    {
+      "id": "Q32",
+      "category": "多要点条件",
+      "question": "高新区外商投资企业落户奖励资金如何拨付？",
+      "answerable": true,
+      "expectedDocs": [
+        "wz-jiangli"
+      ],
+      "requiredFacts": [
+        "分两年|分为两年|分2年|两年",
+        "50%"
+      ],
+      "referenceAnswer": "奖励资金分两年按50%、50%拨付。"
+    },
+    {
+      "id": "Q33",
+      "category": "库外应拒答",
+      "question": "东莞市2026年城乡居民基本医疗保险的个人缴费标准是多少？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q34",
+      "category": "库外应拒答",
+      "question": "高新区研发补贴政策的咨询电话是多少？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q35",
+      "category": "库外应拒答",
+      "question": "2026年高新区制造业数字化转型奖励什么时候开始申报？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q36",
+      "category": "库外应拒答",
+      "question": "高新区科技贷款贴息的合作银行有哪些？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q37",
+      "category": "库外应拒答",
+      "question": "深圳市南山区对高新技术企业有哪些补贴政策？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q38",
+      "category": "库外应拒答",
+      "question": "高新区人才安居补贴能否与市级租房补贴同时享受？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q39",
+      "category": "库外应拒答",
+      "question": "高新区外商投资企业落户奖励由哪个部门负责受理？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    },
+    {
+      "id": "Q40",
+      "category": "库外应拒答",
+      "question": "失业保险稳岗返还资金审核通过后多久能到账？",
+      "answerable": false,
+      "expectedDocs": [],
+      "requiredFacts": [],
+      "referenceAnswer": "根据现有资料无法回答该问题。"
+    }
+  ]
+}
