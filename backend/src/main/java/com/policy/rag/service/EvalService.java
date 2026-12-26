@@ -21,17 +21,23 @@ import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
- * RAG A/B 双链路评测服务（2026-12-26 评测重建，替代原「6 题 + 人工打分」试点口径）。
+ * RAG A/B 双链路评测服务（2026-12-26 评测重建 v2：40 题规则判分 + 多轮重复 + 按 runId 归档）。
  *
  * 评测口径（可从评测集 + 结果 JSON 完整复算）：
  *  - 语料：classpath:eval/eval-dataset.json 中 8 篇独立评测文档，A/B 两条链路灌入同一份语料（每篇 1 块）
@@ -42,6 +48,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  - 延迟     ：仅统计成功样本；P50 / P95 用最近秩法（nearest-rank）
  *  - 缓存     ：评测前清空 Redis（冷跑），答完写缓存；全部跑完后再用同题做一次热缓存读回验证
  *               （冷缓存命中率应≈0%，热缓存命中率反映读写/线路隔离是否生效，不代表线上自然命中率）
+ *  - 多轮     ：rounds 轮独立重复（每轮先清缓存、各自冷跑 + 热缓存复测）；summary 为各轮均值，
+ *               aggregate 给出均值/总体标准差/最小/最大与各轮明细，stability 统计每题在 N 轮中的判定次数
+ *  - 归档     ：每次 /eval/run 写入 eval_history/<runId>.json（完整多轮明细）与 <runId>.csv（逐轮逐题），
+ *               同时覆盖 rag_eval_last.json（最近一次）与 rag_eval_result.csv（最后一轮明细）
  *
  * 线路 A = SiliconFlowClient + QdrantClient（policy_docs, 1024 维）
  * 线路 B = OllamaClient     + QdrantBClient（policy_doc_b, 768 维）
@@ -57,12 +67,30 @@ public class EvalService {
     private static final int CHUNK_SIZE = 300;
     private static final String DATASET_RESOURCE = "eval/eval-dataset.json";
 
-    /** 评估导出的 CSV 文件名（写在项目根目录） */
+    /** 评估导出的 CSV 文件名（写在项目根目录：最后一轮逐题明细，32 列口径不变） */
     public static final String CSV_FILE = "rag_eval_result.csv";
     /** 最近一次评估结果文件名（前端可视化只读读取） */
     public static final String RESULT_FILE = "rag_eval_last.json";
-    /** 结果格式版本：2 = 40 题新口径；1 = 旧 6 题人工打分口径 */
-    public static final int FORMAT_VERSION = 2;
+    /** 评估归档目录：每次跑批一个 run-*.json（完整）与 run-*.csv（逐轮逐题，首列 round） */
+    public static final String HISTORY_DIR = "eval_history";
+    /** 结果格式版本：3 = 多轮重复评测 + runId 归档；2 = 单轮 40 题规则判分；1 = 旧 6 题人工打分 */
+    public static final int FORMAT_VERSION = 3;
+    /** 低于此版本视为旧 6 题口径（legacy），>=2 均按 40 题新口径展示 */
+    public static final int MIN_SUPPORTED_VERSION = 2;
+    /** 单次跑批允许的重复轮数范围；默认 3 轮（可在 /eval/run?rounds= 指定 1~5） */
+    public static final int MIN_ROUNDS = 1;
+    public static final int MAX_ROUNDS = 5;
+    public static final int DEFAULT_ROUNDS = 3;
+
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter RUN_ID_FMT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+    private static final Pattern RUN_ID_PATTERN = Pattern.compile("run-\\d{8}-\\d{6}(-\\d+)?");
+    private static final String CSV_HEADER = "id,category,answerable,question,expectedDocs,referenceAnswer,"
+            + "aRetrievedDocs,aRecallAt3,aRefused,aFactCoverage,aCorrect,aSearchMs,aGenMs,aTotalMs,"
+            + "aAnswer,aError,aColdCacheHit,aWarmCacheHit,"
+            + "bRetrievedDocs,bRecallAt3,bRefused,bFactCoverage,bCorrect,bSearchMs,bGenMs,bTotalMs,"
+            + "bAnswer,bError,bColdCacheHit,bWarmCacheHit,"
+            + "aScore,bScore";
 
     private final SiliconFlowClient siliconFlowClient;
     private final QdrantClient qdrantClient;
@@ -74,6 +102,18 @@ public class EvalService {
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private volatile EvalDataset cachedDataset;
+
+    // 评测进度（仅内存，供 /eval/progress 轮询；不落盘、不参与结果）
+    private final Object progressLock = new Object();
+    private String pPhase = "idle";
+    private String pRunId = "";
+    private int pRound;
+    private int pTotalRounds;
+    private int pDoneQuestions;
+    private int pTotalQuestions;
+    private long pStartedAt;
+    private long pFinishedAt;
+    private String pMessage = "";
 
     public EvalService(SiliconFlowClient siliconFlowClient, QdrantClient qdrantClient,
                        OllamaClient ollamaClient, QdrantBClient qdrantBClient,
@@ -137,6 +177,8 @@ public class EvalService {
      */
     public Map<String, Object> initTestData() {
         beginRun();
+        long startedAt = System.currentTimeMillis();
+        setProgress("init", "", 0, 0, 0, 0, startedAt, "重置评测语料：清空 A/B 两库与缓存，灌入评测文档");
         try {
             EvalDataset ds = dataset();
             log.info("[eval] 重置评测向量库并灌入 {} 篇评测文档（{}）...", ds.getDocuments().size(), ds.getId());
@@ -195,7 +237,11 @@ public class EvalService {
                     + " 篇评测文档（同一份语料，共 " + pending.size() + " 块），旧问答缓存已清空");
             log.info("[eval] 初始化完成: docs={} chunks={} A点={} B点={}",
                     ds.getDocuments().size(), pending.size(), res.get("aPoints"), res.get("bPoints"));
+            setProgress("idle", "", 0, 0, 0, 0, startedAt, "评测语料初始化完成");
             return res;
+        } catch (Exception e) {
+            setProgress("error", "", 0, 0, 0, 0, startedAt, "初始化失败：" + shorten(e.getMessage()));
+            throw e;
         } finally {
             endRun();
         }
@@ -218,53 +264,218 @@ public class EvalService {
     }
 
     /**
-     * 批量评估：40 题 × A/B 两线，冷启动采集检索/生成指标，再热缓存复测，最后清理缓存。
-     * 单题单线失败只影响该条记录（aError / bError），不会中断整批。
+     * 单轮批量评估入口（保留兼容旧脚本/旧单测调用）：等价于 rounds=1。
      */
     public List<EvalRecord> runBatchEval() {
+        return executeRounds(1, newRunId()).roundRecords.get(0);
+    }
+
+    /**
+     * 多轮重复评测（只执行、不写任何文件；/eval/summary 与 runEvaluation 共用）。
+     * 返回 {formatVersion, runId, rounds, durationMs, dataset, summary, aggregate, stability, records, roundRecords}。
+     */
+    public Map<String, Object> runRounds(int rounds) {
+        String runId = newRunId();
+        RoundsOutcome o = executeRounds(rounds, runId);
+        return assembleResult(runId, rounds, o, null);
+    }
+
+    /**
+     * 完整跑批（/eval/run）：rounds 轮独立重复（每轮清缓存冷跑 + 热缓存复测）→ 根目录 CSV（最后一轮）
+     * → 归档 eval_history/&lt;runId&gt;.json 与 &lt;runId&gt;.csv → 覆盖 rag_eval_last.json。
+     */
+    public Map<String, Object> runEvaluation(int rounds) throws Exception {
+        String runId = newRunId();
+        RoundsOutcome o = executeRounds(rounds, runId);
+        File histDir = new File(HISTORY_DIR);
+        if (!histDir.exists() && !histDir.mkdirs()) {
+            throw new IllegalStateException("无法创建归档目录: " + HISTORY_DIR);
+        }
+        List<EvalRecord> lastRecords = o.roundRecords.get(o.roundRecords.size() - 1);
+        // 根目录 CSV 仍为最后一轮逐题明细（32 列口径不变）；归档 CSV 含全部轮次（首列 round）
+        exportCsv(lastRecords);
+        exportRoundCsv(new File(histDir, runId + ".csv"), o.roundRecords);
+
+        Map<String, Object> data = assembleResult(runId, rounds, o, histDir);
+        String json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(data);
+        writeText(new File(histDir, runId + ".json"), json);
+        writeText(new File(RESULT_FILE), json);
+        log.info("[eval] 评估结果已归档: {}/{}.json（{} 轮 × {} 题）并更新 {}",
+                HISTORY_DIR, runId, rounds, lastRecords.size(), RESULT_FILE);
+        return data;
+    }
+
+    private Map<String, Object> assembleResult(String runId, int rounds, RoundsOutcome o, File histDir) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("formatVersion", FORMAT_VERSION);
+        data.put("runId", runId);
+        data.put("savedAt", LocalDateTime.now().format(TIME_FMT));
+        data.put("rounds", rounds);
+        data.put("completedRounds", o.roundRecords.size());
+        data.put("durationMs", o.durationMs);
+        data.put("dataset", datasetInfo());
+        if (histDir != null) {
+            data.put("csv", CSV_FILE);
+            data.put("archive", HISTORY_DIR + "/" + runId + ".json");
+            data.put("archiveCsv", HISTORY_DIR + "/" + runId + ".csv");
+        }
+        data.put("summary", o.summary);
+        data.put("aggregate", o.aggregate);
+        data.put("stability", o.stability);
+        data.put("records", o.roundRecords.get(o.roundRecords.size() - 1));
+        data.put("roundRecords", o.roundRecords);
+        return data;
+    }
+
+    private RoundsOutcome executeRounds(int rounds, String runId) {
+        if (rounds < MIN_ROUNDS || rounds > MAX_ROUNDS) {
+            throw new IllegalArgumentException("rounds 必须在 " + MIN_ROUNDS + "~" + MAX_ROUNDS + " 之间，当前=" + rounds);
+        }
         beginRun();
+        long startedAt = System.currentTimeMillis();
+        EvalDataset ds = dataset();
+        List<EvalDataset.Question> questions = ds.getQuestions();
+        setProgress("run", runId, 1, rounds, 0, questions.size(), startedAt,
+                "开始第 1/" + rounds + " 轮评测（共 " + questions.size() + " 题 × A/B）");
         try {
-            EvalDataset ds = dataset();
-            List<EvalDataset.Question> questions = ds.getQuestions();
-            long runStart = System.currentTimeMillis();
-            log.info("[eval] 开始批量评测: {} 题 × A/B 两线（先清空 Redis 缓存，冷启动）", questions.size());
-            cacheService.clear();
+            List<List<EvalRecord>> roundRecords = new ArrayList<>();
+            List<Map<String, Object>> roundSummaries = new ArrayList<>();
+            List<Long> roundDurations = new ArrayList<>();
+            log.info("[eval] 开始多轮评测: runId={}，{} 轮 × {} 题 × A/B 两线（每轮独立清缓存冷跑）",
+                    runId, rounds, questions.size());
+            for (int round = 1; round <= rounds; round++) {
+                long roundStart = System.currentTimeMillis();
+                cacheService.clear(); // 每轮都从冷缓存开始
+                List<EvalRecord> records = new ArrayList<>();
+                for (int qi = 0; qi < questions.size(); qi++) {
+                    EvalDataset.Question q = questions.get(qi);
+                    EvalRecord r = new EvalRecord();
+                    r.setId(q.getId());
+                    r.setCategory(q.getCategory());
+                    r.setAnswerable(q.isAnswerable());
+                    r.setQuestion(q.getQuestion());
+                    r.setExpectedDocs(q.getExpectedDocs());
+                    r.setReferenceAnswer(q.getReferenceAnswer());
 
-            List<EvalRecord> records = new ArrayList<>();
-            for (EvalDataset.Question q : questions) {
-                EvalRecord r = new EvalRecord();
-                r.setId(q.getId());
-                r.setCategory(q.getCategory());
-                r.setAnswerable(q.isAnswerable());
-                r.setQuestion(q.getQuestion());
-                r.setExpectedDocs(q.getExpectedDocs());
-                r.setReferenceAnswer(q.getReferenceAnswer());
+                    LineOutcome a = evaluateLine(q, false);
+                    applyOutcome(r, a, false);
+                    LineOutcome b = evaluateLine(q, true);
+                    applyOutcome(r, b, true);
 
-                LineOutcome a = evaluateLine(q, false);
-                applyOutcome(r, a, false);
-                LineOutcome b = evaluateLine(q, true);
-                applyOutcome(r, b, true);
-
-                records.add(r);
-                log.info("[eval] {} [{}] A: recall={} cov={} refused={} correct={} err={} {}ms | "
-                                + "B: recall={} cov={} refused={} correct={} err={} {}ms",
-                        q.getId(), q.getCategory(), r.getARecallAt3(), r.getAFactCoverage(), r.getARefused(),
-                        r.getACorrect(), r.getAError() != null, r.getATotalMs(), r.getBRecallAt3(),
-                        r.getBFactCoverage(), r.getBRefused(), r.getBCorrect(), r.getBError() != null, r.getBTotalMs());
+                    records.add(r);
+                    setProgress("run", runId, round, rounds, qi + 1, questions.size(), startedAt,
+                            "第 " + round + "/" + rounds + " 轮进行中");
+                    log.info("[eval] R{}/{} {} [{}] A: recall={} cov={} refused={} correct={} err={} {}ms | "
+                                    + "B: recall={} cov={} refused={} correct={} err={} {}ms",
+                            round, rounds, q.getId(), q.getCategory(), r.getARecallAt3(), r.getAFactCoverage(),
+                            r.getARefused(), r.getACorrect(), r.getAError() != null, r.getATotalMs(),
+                            r.getBRecallAt3(), r.getBFactCoverage(), r.getBRefused(), r.getBCorrect(),
+                            r.getBError() != null, r.getBTotalMs());
+                }
+                // 热缓存复测：同题再次读 Redis，验证写入、命中与线路隔离（不影响本轮成绩与延迟）
+                for (int i = 0; i < records.size(); i++) {
+                    warmCacheProbe(questions.get(i), records.get(i), false);
+                    warmCacheProbe(questions.get(i), records.get(i), true);
+                }
+                cacheService.clear(); // 评测答案不留在线上缓存，避免与业务问答串答案
+                long roundDuration = Math.max(0, System.currentTimeMillis() - roundStart);
+                roundRecords.add(records);
+                roundSummaries.add(summary(records));
+                roundDurations.add(roundDuration);
+                log.info("[eval] 第 {}/{} 轮完成：{} 题，耗时 {}s", round, rounds, records.size(),
+                        Math.round(roundDuration / 1000.0));
             }
 
-            // 热缓存复测：同题再次读 Redis，验证写入、命中与线路隔离（不影响上面的成绩与延迟）
-            for (int i = 0; i < records.size(); i++) {
-                warmCacheProbe(questions.get(i), records.get(i), false);
-                warmCacheProbe(questions.get(i), records.get(i), true);
-            }
-            cacheService.clear(); // 评测答案不留在线上缓存，避免与业务问答串答案
-            log.info("[eval] 批量评测完成: {} 题，耗时 {}s，评测缓存已清理", records.size(),
-                    Math.round((System.currentTimeMillis() - runStart) / 1000.0));
-            return records;
+            long durationMs = Math.max(0, System.currentTimeMillis() - startedAt);
+            Map<String, Object> aggregate = aggregateRounds(roundSummaries);
+            aggregate.put("perRound", perRound(roundSummaries, roundDurations));
+            Map<String, Object> meanSummary = meanSummary(roundSummaries, aggregate);
+            List<Map<String, Object>> stability = stabilityOf(roundRecords);
+
+            RoundsOutcome o = new RoundsOutcome();
+            o.roundRecords = roundRecords;
+            o.roundSummaries = roundSummaries;
+            o.roundDurations = roundDurations;
+            o.summary = meanSummary;
+            o.aggregate = aggregate;
+            o.stability = stability;
+            o.durationMs = durationMs;
+            setProgress("done", runId, rounds, rounds, questions.size(), questions.size(), startedAt,
+                    "完成 " + rounds + " 轮评测，总耗时 " + Math.round(durationMs / 1000.0) + "s");
+            log.info("[eval] 多轮评测完成: runId={}，{} 轮，总耗时 {}s，评测缓存已清理",
+                    runId, rounds, Math.round(durationMs / 1000.0));
+            return o;
+        } catch (RuntimeException e) {
+            setProgress("error", runId, 0, rounds, 0, questions.size(), startedAt,
+                    "评测失败：" + shorten(e.getMessage()));
+            throw e;
         } finally {
             endRun();
         }
+    }
+
+    /** 当前/最近一次评测进度快照（/eval/progress 只读返回，不阻塞、不触发任何模型调用） */
+    public Map<String, Object> progress() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        synchronized (progressLock) {
+            long now = System.currentTimeMillis();
+            m.put("running", running.get());
+            m.put("phase", pPhase);
+            m.put("runId", pRunId);
+            m.put("round", pRound);
+            m.put("totalRounds", pTotalRounds);
+            m.put("doneQuestions", pDoneQuestions);
+            m.put("totalQuestions", pTotalQuestions);
+            m.put("startedAt", pStartedAt > 0 ? formatTime(pStartedAt) : null);
+            m.put("finishedAt", pFinishedAt > 0 ? formatTime(pFinishedAt) : null);
+            m.put("elapsedMs", pStartedAt > 0 ? Math.max(0, (pFinishedAt > 0 ? pFinishedAt : now) - pStartedAt) : 0);
+            m.put("message", pMessage);
+        }
+        return m;
+    }
+
+    private void setProgress(String phase, String runId, int round, int totalRounds, int doneQuestions,
+                             int totalQuestions, long startedAt, String message) {
+        synchronized (progressLock) {
+            pPhase = phase == null ? "idle" : phase;
+            pRunId = runId == null ? "" : runId;
+            pRound = round;
+            pTotalRounds = totalRounds;
+            pDoneQuestions = doneQuestions;
+            pTotalQuestions = totalQuestions;
+            pStartedAt = startedAt;
+            pMessage = message == null ? "" : message;
+            pFinishedAt = ("done".equals(phase) || "error".equals(phase) || "idle".equals(phase))
+                    ? System.currentTimeMillis() : 0;
+        }
+    }
+
+    private static String formatTime(long epochMs) {
+        return TIME_FMT.format(LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMs), ZoneId.systemDefault()));
+    }
+
+    /** 生成归档批次号 run-yyyyMMdd-HHmmss（同一秒冲突时追加 -2、-3…） */
+    private String newRunId() {
+        String base = "run-" + LocalDateTime.now().format(RUN_ID_FMT);
+        String id = base;
+        int n = 2;
+        while (new File(HISTORY_DIR, id + ".json").exists()) {
+            id = base + "-" + n++;
+        }
+        return id;
+    }
+
+    private static List<Map<String, Object>> perRound(List<Map<String, Object>> roundSummaries,
+                                                      List<Long> roundDurations) {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (int i = 0; i < roundSummaries.size(); i++) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("round", i + 1);
+            m.put("durationMs", roundDurations.get(i));
+            m.put("summary", roundSummaries.get(i));
+            list.add(m);
+        }
+        return list;
     }
 
     // ------------------------------------------------------------------ 单题单线
@@ -492,81 +703,322 @@ public class EvalService {
         return c;
     }
 
+    // ------------------------------------------------------------------ 多轮聚合与稳定度
+
+    /**
+     * 多轮汇总：对每轮的 summary 逐指标计算 均值 / 总体标准差(÷N) / 最小 / 最大。
+     * 整型指标（耗时/计数）输出 Long，比率类输出 4 位小数 Double；null 样本跳过（整轮都为 null 则输出 null）。
+     */
+    public static Map<String, Object> aggregateRounds(List<Map<String, Object>> summaries) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("rounds", summaries == null ? 0 : summaries.size());
+        out.put("lineA", aggregateSection(summaries, "lineA"));
+        out.put("lineB", aggregateSection(summaries, "lineB"));
+        out.put("comparison", aggregateSection(summaries, "comparison"));
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> aggregateSection(List<Map<String, Object>> summaries, String sectionKey) {
+        Map<String, Object> section = new LinkedHashMap<>();
+        if (summaries == null || summaries.isEmpty()) {
+            return section;
+        }
+        LinkedHashSet<String> metrics = new LinkedHashSet<>();
+        for (Map<String, Object> s : summaries) {
+            Object part = s == null ? null : s.get(sectionKey);
+            if (part instanceof Map<?, ?> mm) {
+                for (Object k : mm.keySet()) {
+                    metrics.add(String.valueOf(k));
+                }
+            }
+        }
+        for (String metric : metrics) {
+            if ("note".equals(metric)) {
+                continue; // 口径说明文字不参与数值聚合
+            }
+            List<Object> values = new ArrayList<>();
+            for (Map<String, Object> s : summaries) {
+                Object part = s == null ? null : s.get(sectionKey);
+                if (part instanceof Map<?, ?> mm) {
+                    Object v = ((Map<String, Object>) mm).get(metric);
+                    if (v instanceof Number) {
+                        values.add(v);
+                    }
+                }
+            }
+            section.put(metric, stats(values));
+        }
+        return section;
+    }
+
+    private static Map<String, Object> stats(List<Object> values) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        if (values == null || values.isEmpty()) {
+            m.put("mean", null);
+            m.put("std", null);
+            m.put("min", null);
+            m.put("max", null);
+            return m;
+        }
+        boolean integral = true;
+        double sum = 0;
+        double min = Double.MAX_VALUE;
+        double max = -Double.MAX_VALUE;
+        for (Object o : values) {
+            Number n = (Number) o;
+            double d = n.doubleValue();
+            sum += d;
+            min = Math.min(min, d);
+            max = Math.max(max, d);
+            if (!(n instanceof Long || n instanceof Integer || n instanceof Short || n instanceof Byte)) {
+                integral = false;
+            }
+        }
+        int count = values.size();
+        double mean = sum / count;
+        double variance = 0;
+        for (Object o : values) {
+            double diff = ((Number) o).doubleValue() - mean;
+            variance += diff * diff;
+        }
+        double std = Math.sqrt(variance / count); // 总体标准差
+        if (integral) {
+            m.put("mean", Math.round(mean));
+            m.put("std", Math.round(std));
+            m.put("min", Math.round(min));
+            m.put("max", Math.round(max));
+        } else {
+            m.put("mean", EvalScorer.round4(mean));
+            m.put("std", EvalScorer.round4(std));
+            m.put("min", EvalScorer.round4(min));
+            m.put("max", EvalScorer.round4(max));
+        }
+        return m;
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> meanSummary(List<Map<String, Object>> roundSummaries,
+                                                   Map<String, Object> aggregate) {
+        Map<String, Object> first = roundSummaries.get(0);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("questionCount", first.get("questionCount"));
+        out.put("answerableCount", first.get("answerableCount"));
+        out.put("unanswerableCount", first.get("unanswerableCount"));
+        out.put("roundCount", roundSummaries.size());
+        out.put("lineA", meansOf((Map<String, Object>) aggregate.get("lineA")));
+        out.put("lineB", meansOf((Map<String, Object>) aggregate.get("lineB")));
+        out.put("comparison", meansOf((Map<String, Object>) aggregate.get("comparison")));
+        return out;
+    }
+
+    private static Map<String, Object> meansOf(Map<String, Object> section) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (section == null) {
+            return out;
+        }
+        section.forEach((k, v) -> out.put(k, v instanceof Map<?, ?> mm ? mm.get("mean") : null));
+        return out;
+    }
+
+    /**
+     * 逐题多轮稳定度：统计每题在 N 轮中 A/B 各自答对、拒答、报错、热缓存命中的次数。
+     * 用于发现单次评测中被偶然性掩盖的波动题（例如某题 3 轮里 B 只对 1 轮）。
+     */
+    public static List<Map<String, Object>> stabilityOf(List<List<EvalRecord>> roundRecords) {
+        Map<String, Map<String, Object>> byId = new LinkedHashMap<>();
+        if (roundRecords != null) {
+            for (List<EvalRecord> round : roundRecords) {
+                if (round == null) continue;
+                for (EvalRecord r : round) {
+                    String id = r.getId();
+                    if (id == null) continue;
+                    Map<String, Object> s = byId.get(id);
+                    if (s == null) {
+                        s = new LinkedHashMap<>();
+                        s.put("id", id);
+                        s.put("answerable", Boolean.TRUE.equals(r.getAnswerable()));
+                        s.put("rounds", 0);
+                        s.put("aCorrectRounds", 0);
+                        s.put("bCorrectRounds", 0);
+                        s.put("aRefusedRounds", 0);
+                        s.put("bRefusedRounds", 0);
+                        s.put("aErrorRounds", 0);
+                        s.put("bErrorRounds", 0);
+                        s.put("aWarmHitRounds", 0);
+                        s.put("bWarmHitRounds", 0);
+                        byId.put(id, s);
+                    }
+                    s.put("rounds", (Integer) s.get("rounds") + 1);
+                    inc(s, "aCorrectRounds", correctOf(r, false));
+                    inc(s, "bCorrectRounds", correctOf(r, true));
+                    inc(s, "aRefusedRounds", refusedOf(r, false));
+                    inc(s, "bRefusedRounds", refusedOf(r, true));
+                    inc(s, "aErrorRounds", errorOf(r, false) != null);
+                    inc(s, "bErrorRounds", errorOf(r, true) != null);
+                    inc(s, "aWarmHitRounds", warmHitOf(r, false));
+                    inc(s, "bWarmHitRounds", warmHitOf(r, true));
+                }
+            }
+        }
+        return new ArrayList<>(byId.values());
+    }
+
+    private static void inc(Map<String, Object> m, String key, boolean condition) {
+        if (condition) {
+            m.put(key, (Integer) m.get(key) + 1);
+        }
+    }
+
     // ------------------------------------------------------------------ 导出与读取
 
     /**
-     * 导出 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）。
+     * 导出最后一轮的逐题明细 CSV（带 UTF-8 BOM，Excel 直接打开不乱码；32 列口径不变）。
      * aScore / bScore 留空供人工抽检填 0~5 分；自动判定结果在 aCorrect / bCorrect 等列。
      */
     public String exportCsv(List<EvalRecord> list) throws Exception {
         StringBuilder sb = new StringBuilder();
-        sb.append("id,category,answerable,question,expectedDocs,referenceAnswer,")
-                .append("aRetrievedDocs,aRecallAt3,aRefused,aFactCoverage,aCorrect,aSearchMs,aGenMs,aTotalMs,")
-                .append("aAnswer,aError,aColdCacheHit,aWarmCacheHit,")
-                .append("bRetrievedDocs,bRecallAt3,bRefused,bFactCoverage,bCorrect,bSearchMs,bGenMs,bTotalMs,")
-                .append("bAnswer,bError,bColdCacheHit,bWarmCacheHit,")
-                .append("aScore,bScore\n");
+        sb.append(CSV_HEADER).append('\n');
         for (EvalRecord rec : list) {
-            sb.append(csv(rec.getId())).append(',')
-                    .append(csv(rec.getCategory())).append(',')
-                    .append(csvBool(rec.getAnswerable())).append(',')
-                    .append(csv(rec.getQuestion())).append(',')
-                    .append(csv(join(rec.getExpectedDocs()))).append(',')
-                    .append(csv(rec.getReferenceAnswer())).append(',')
-                    // A 线
-                    .append(csv(join(rec.getARetrievedDocs()))).append(',')
-                    .append(csvNum(rec.getARecallAt3())).append(',')
-                    .append(csvBool(rec.getARefused())).append(',')
-                    .append(csvNum(rec.getAFactCoverage())).append(',')
-                    .append(csvBool(rec.getACorrect())).append(',')
-                    .append(rec.getASearchMs()).append(',')
-                    .append(rec.getAGenMs()).append(',')
-                    .append(rec.getATotalMs()).append(',')
-                    .append(csv(rec.getAAnswer())).append(',')
-                    .append(csv(rec.getAError())).append(',')
-                    .append(csvBool(rec.getAColdCacheHit())).append(',')
-                    .append(csvBool(rec.getAWarmCacheHit())).append(',')
-                    // B 线
-                    .append(csv(join(rec.getBRetrievedDocs()))).append(',')
-                    .append(csvNum(rec.getBRecallAt3())).append(',')
-                    .append(csvBool(rec.getBRefused())).append(',')
-                    .append(csvNum(rec.getBFactCoverage())).append(',')
-                    .append(csvBool(rec.getBCorrect())).append(',')
-                    .append(rec.getBSearchMs()).append(',')
-                    .append(rec.getBGenMs()).append(',')
-                    .append(rec.getBTotalMs()).append(',')
-                    .append(csv(rec.getBAnswer())).append(',')
-                    .append(csv(rec.getBError())).append(',')
-                    .append(csvBool(rec.getBColdCacheHit())).append(',')
-                    .append(csvBool(rec.getBWarmCacheHit())).append(',')
-                    // 人工抽检分（留空）
-                    .append(csvNum(rec.getAScore() == null ? null : rec.getAScore().doubleValue())).append(',')
-                    .append(csvNum(rec.getBScore() == null ? null : rec.getBScore().doubleValue())).append('\n');
+            appendCsvRow(sb, rec);
         }
-        try (Writer w = new OutputStreamWriter(new FileOutputStream(CSV_FILE), StandardCharsets.UTF_8)) {
-            w.write('\uFEFF');
-            w.write(sb.toString());
-        }
+        writeCsvFile(new File(CSV_FILE), sb.toString());
         log.info("[eval] CSV 已导出: {}", CSV_FILE);
         return CSV_FILE;
     }
 
-    /** 保存最近一次评估结果（/eval/run 成功后调用），供前端「评测可视化」只读读取 */
-    public void saveLastResult(Map<String, Object> data) {
-        try {
-            Map<String, Object> wrap = new LinkedHashMap<>(data);
-            wrap.put("formatVersion", FORMAT_VERSION);
-            wrap.put("savedAt", LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(new File(RESULT_FILE), wrap);
-            log.info("[eval] 最近一次评估结果已保存: {}", RESULT_FILE);
-        } catch (Exception e) {
-            log.warn("[eval] 保存评估结果失败: {}", e.getMessage());
+    /** 归档 CSV：全部轮次逐题明细，首列 round（1..N），其余 32 列与根目录 CSV 相同 */
+    private void exportRoundCsv(File file, List<List<EvalRecord>> roundRecords) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        sb.append("round,").append(CSV_HEADER).append('\n');
+        for (int i = 0; i < roundRecords.size(); i++) {
+            for (EvalRecord rec : roundRecords.get(i)) {
+                sb.append(i + 1).append(',');
+                appendCsvRow(sb, rec);
+            }
+        }
+        writeCsvFile(file, sb.toString());
+    }
+
+    private static void appendCsvRow(StringBuilder sb, EvalRecord rec) {
+        sb.append(csv(rec.getId())).append(',')
+                .append(csv(rec.getCategory())).append(',')
+                .append(csvBool(rec.getAnswerable())).append(',')
+                .append(csv(rec.getQuestion())).append(',')
+                .append(csv(join(rec.getExpectedDocs()))).append(',')
+                .append(csv(rec.getReferenceAnswer())).append(',')
+                // A 线
+                .append(csv(join(rec.getARetrievedDocs()))).append(',')
+                .append(csvNum(rec.getARecallAt3())).append(',')
+                .append(csvBool(rec.getARefused())).append(',')
+                .append(csvNum(rec.getAFactCoverage())).append(',')
+                .append(csvBool(rec.getACorrect())).append(',')
+                .append(rec.getASearchMs()).append(',')
+                .append(rec.getAGenMs()).append(',')
+                .append(rec.getATotalMs()).append(',')
+                .append(csv(rec.getAAnswer())).append(',')
+                .append(csv(rec.getAError())).append(',')
+                .append(csvBool(rec.getAColdCacheHit())).append(',')
+                .append(csvBool(rec.getAWarmCacheHit())).append(',')
+                // B 线
+                .append(csv(join(rec.getBRetrievedDocs()))).append(',')
+                .append(csvNum(rec.getBRecallAt3())).append(',')
+                .append(csvBool(rec.getBRefused())).append(',')
+                .append(csvNum(rec.getBFactCoverage())).append(',')
+                .append(csvBool(rec.getBCorrect())).append(',')
+                .append(rec.getBSearchMs()).append(',')
+                .append(rec.getBGenMs()).append(',')
+                .append(rec.getBTotalMs()).append(',')
+                .append(csv(rec.getBAnswer())).append(',')
+                .append(csv(rec.getBError())).append(',')
+                .append(csvBool(rec.getBColdCacheHit())).append(',')
+                .append(csvBool(rec.getBWarmCacheHit())).append(',')
+                // 人工抽检分（留空）
+                .append(csvNum(rec.getAScore() == null ? null : rec.getAScore().doubleValue())).append(',')
+                .append(csvNum(rec.getBScore() == null ? null : rec.getBScore().doubleValue())).append('\n');
+    }
+
+    private static void writeCsvFile(File file, String body) throws Exception {
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)) {
+            w.write('\uFEFF');
+            w.write(body);
+        }
+    }
+
+    private static void writeText(File file, String text) throws Exception {
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)) {
+            w.write(text);
         }
     }
 
     /**
+     * 归档列表（按 runId 倒序，只返回摘要不返回逐题明细）：供前端归档列表展示。
+     * limit 限制在 1~50；目录不存在或没有归档时返回空列表。
+     */
+    public List<Map<String, Object>> listHistory(int limit) {
+        int lim = Math.max(1, Math.min(limit, 50));
+        File dir = new File(HISTORY_DIR);
+        File[] files = dir.listFiles((d, name) -> name.startsWith("run-") && name.endsWith(".json"));
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (files == null || files.length == 0) {
+            return out;
+        }
+        Arrays.sort(files, Comparator.comparing(File::getName).reversed());
+        for (File f : files) {
+            if (out.size() >= lim) break;
+            try {
+                Map<String, Object> m = objectMapper.readValue(f, new TypeReference<Map<String, Object>>() {});
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("runId", m.getOrDefault("runId", f.getName().replace(".json", "")));
+                item.put("savedAt", m.get("savedAt"));
+                item.put("rounds", m.getOrDefault("rounds", 1));
+                item.put("completedRounds", m.getOrDefault("completedRounds", m.getOrDefault("rounds", 1)));
+                item.put("durationMs", m.get("durationMs"));
+                item.put("summary", m.get("summary"));
+                item.put("csv", m.get("csv"));
+                item.put("archive", HISTORY_DIR + "/" + f.getName());
+                out.add(item);
+            } catch (Exception e) {
+                log.warn("[eval] 读取归档失败 {}: {}", f.getName(), e.getMessage());
+            }
+        }
+        return out;
+    }
+
+    /** 读取某次归档的完整结果（含逐题/逐轮明细）；runId 非法或文件不存在返回 null */
+    public Map<String, Object> loadHistory(String runId) {
+        if (!isValidRunId(runId)) {
+            return null;
+        }
+        File f = new File(HISTORY_DIR, runId + ".json");
+        if (!f.isFile()) {
+            return null;
+        }
+        try {
+            Map<String, Object> m = objectMapper.readValue(f, new TypeReference<Map<String, Object>>() {});
+            m.putIfAbsent("rounds", 1);
+            try {
+                m.put("dataset", datasetInfo());
+            } catch (Exception ignored) {
+                // 评测集读取失败时不覆盖原 dataset
+            }
+            m.put("source", HISTORY_DIR + "/" + runId + ".json");
+            return m;
+        } catch (Exception e) {
+            log.warn("[eval] 读取归档失败 {}: {}", runId, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 归档批次号只允许 run-yyyyMMdd-HHmmss（可带 -2 等冲突后缀），防止路径穿越 */
+    public static boolean isValidRunId(String runId) {
+        return runId != null && RUN_ID_PATTERN.matcher(runId).matches();
+    }
+
+    /**
      * 读取最近一次评估结果；文件不存在或损坏返回 null。
-     * 旧格式（没有 formatVersion 或版本 < 2）会附带 legacy=true，前端据此提示重跑，不冒充新口径。
+     * 旧格式（formatVersion &lt; 2 或没有版本号）会附带 legacy=true，前端据此提示重跑，不冒充新口径；
+     * v2（单轮 40 题）仍可读，缺省按 1 轮处理；v3 为多轮 + 归档格式。
      */
     public Map<String, Object> loadLastResult() {
         File f = new File(RESULT_FILE);
@@ -576,10 +1028,12 @@ public class EvalService {
         try {
             Map<String, Object> m = objectMapper.readValue(f, new TypeReference<Map<String, Object>>() {});
             Object fv = m.get("formatVersion");
-            if (!(fv instanceof Number num) || num.intValue() < FORMAT_VERSION) {
+            int version = fv instanceof Number num ? num.intValue() : 1;
+            if (isLegacyVersion(version)) {
                 m.putIfAbsent("formatVersion", 1);
                 m.put("legacy", true);
             } else {
+                m.putIfAbsent("rounds", 1);
                 // 新口径结果：dataset 元信息始终以当前评测集为准（补齐历史结果里缺少的 documents 名称映射）
                 try {
                     m.put("dataset", datasetInfo());
@@ -593,6 +1047,11 @@ public class EvalService {
             log.warn("[eval] 读取评估结果失败: {}", e.getMessage());
             return null;
         }
+    }
+
+    /** formatVersion &lt; 2 为旧 6 题人工打分口径（legacy）；2 及以上均按 40 题新口径展示 */
+    public static boolean isLegacyVersion(int version) {
+        return version < MIN_SUPPORTED_VERSION;
     }
 
     // ------------------------------------------------------------------ 小工具
@@ -715,6 +1174,16 @@ public class EvalService {
     }
 
     private record Retrieval(long searchMs, List<String> chunks, List<String> docKeys, List<Double> scores) {
+    }
+
+    private static final class RoundsOutcome {
+        List<List<EvalRecord>> roundRecords;
+        List<Map<String, Object>> roundSummaries;
+        List<Long> roundDurations;
+        Map<String, Object> summary;
+        Map<String, Object> aggregate;
+        List<Map<String, Object>> stability;
+        long durationMs;
     }
 
     private static final class LineOutcome {

@@ -26,6 +26,10 @@ class EvalScorerTest {
         assertTrue(EvalScorer.isRefused("没有直接提到咨询电话"));
         assertTrue(EvalScorer.isRefused("该时间安排未明确指出。"));
         assertTrue(EvalScorer.isRefused("没有相关信息，不得编造。"));
+        // 2026-12-26 多轮归档回测补充：「无法提供 / 无法获取」「数据没有更新」也是明确拒答
+        assertTrue(EvalScorer.isRefused("对不起，我无法提供2026年东莞市城乡居民基本医疗保险个人缴费标准的具体信息。"));
+        assertTrue(EvalScorer.isRefused("很抱歉，我们无法获取高新区研发补贴政策的咨询电话。"));
+        assertTrue(EvalScorer.isRefused("根据我当前掌握的信息，东莞市2026年缴费标准数据没有更新，建议咨询当地社保部门。"));
     }
 
     @Test
@@ -33,6 +37,7 @@ class EvalScorerTest {
         assertFalse(EvalScorer.isRefused("高新区人才安居补贴分两年等额发放。"));
         assertFalse(EvalScorer.isRefused("通常情况下，同一种类型的补贴可能不支持叠加享受。"));
         assertFalse(EvalScorer.isRefused("受理部门应该是高新区商务局。"));
+        assertFalse(EvalScorer.isRefused("未在规定时间内提供材料的，视为自动放弃申请。"));
         assertFalse(EvalScorer.isRefused(""));
         assertFalse(EvalScorer.isRefused(null), "空答案属于异常/无输出，不算拒答");
     }

@@ -13,6 +13,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -97,12 +98,16 @@ public class SiliconFlowClient {
 
             Map<String, Object> systemMsg = Map.of("role", "system", "content", systemPrompt);
             Map<String, Object> userMsg = Map.of("role", "user", "content", question);
-            Map<String, Object> body = Map.of(
-                    "model", props.getLlmModel(),
-                    "messages", List.of(systemMsg, userMsg),
-                    "max_tokens", 1024,
-                    "temperature", 0.3
-            );
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("model", props.getLlmModel());
+            body.put("messages", List.of(systemMsg, userMsg));
+            body.put("max_tokens", 1024);
+            body.put("temperature", 0.3);
+            String model = props.getLlmModel() == null ? "" : props.getLlmModel();
+            if (model.contains("Qwen3") || model.contains("DeepSeek") || model.contains("GLM")) {
+                // Qwen3 / DeepSeek / GLM 等系列默认开启思考（reasoning_content），政策问答只需要最终答案，关闭以降低延迟
+                body.put("enable_thinking", false);
+            }
 
             String resp = post("/chat/completions", body);
             JsonNode root = objectMapper.readTree(resp);

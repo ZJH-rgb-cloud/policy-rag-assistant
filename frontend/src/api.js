@@ -107,9 +107,9 @@ export function clearCache() {
   return http.delete('/rag/cache').then(unwrap) // data: {cleared}
 }
 
-// ---------- A/B 双链路评测（2026-12-26 评测重建：40 题新口径） ----------
+// ---------- A/B 双链路评测（2026-12-26 v2：40 题规则判分 + 多轮重复 + runId 归档） ----------
 export function evalLatest() {
-  return http.get('/eval/latest').then(unwrap) // data: {formatVersion, savedAt, dataset, summary, records, csv} 或 null
+  return http.get('/eval/latest').then(unwrap) // data: {formatVersion, runId, savedAt, rounds, dataset, summary, aggregate, stability, records, csv, archive} 或 null
 }
 
 // 2026-12-26：/eval/init 为破坏性操作，后端要求管理员 + confirm=true，前端 runEval 已弹二次确认
@@ -117,9 +117,25 @@ export function evalInit() {
   return http.get('/eval/init', { params: { confirm: true } }).then(unwrap) // 清空 A/B 两库与缓存，灌入 8 篇评测文档
 }
 
-export function evalRun() {
-  // 40 题 × A/B 两条链路（本地 Ollama + 远程 LLM 可能较慢），超时放宽到 30 分钟
-  return http.get('/eval/run', { timeout: 1800000 }).then(unwrap) // data: {formatVersion, dataset, csv, summary, records}
+// rounds = 1~5（默认 3 轮，每轮 40 题 × A/B 约 7~8 分钟）；超时放宽到 60 分钟
+export function evalRun(rounds = 3) {
+  return http.get('/eval/run', { params: { rounds }, timeout: 3600000 }).then(unwrap)
+  // data: {formatVersion:3, runId, savedAt, rounds, durationMs, dataset, summary, aggregate, stability, records, roundRecords, csv, archive}
+}
+
+// 跑批进度（前端每 3 秒轮询）：{running, phase, runId, round, totalRounds, doneQuestions, totalQuestions, elapsedMs, message}
+export function evalProgress() {
+  return http.get('/eval/progress').then(unwrap)
+}
+
+// 归档列表（摘要，按 runId 倒序）：[{runId, savedAt, rounds, durationMs, summary, archive}]
+export function evalHistory(limit = 10) {
+  return http.get('/eval/history', { params: { limit } }).then(unwrap)
+}
+
+// 某次归档的完整结果（结构与 /eval/latest 相同）
+export function evalHistoryDetail(runId) {
+  return http.get(`/eval/history/${encodeURIComponent(runId)}`).then(unwrap)
 }
 
 // ---------- 智能助手（2026-12-23 新增）：库内 RAG + 库外 AI 兜底 ----------

@@ -26,7 +26,7 @@ import java.util.stream.Collectors;
  * 智能助手（2026-12-23 新增）：把「原来只认入库文档的 RAG」升级为「库内 RAG + 库外 AI 兜底」。
  *
  * 三种模式：
- *  - local 仅本地：等同原有 RagService（线路 A：bge-m3 + Qdrant + Redis 缓存 + Qwen2.5-7B 引原文），
+ *  - local 仅本地：等同原有 RagService（线路 A：bge-m3 + Qdrant + Redis 缓存 + DeepSeek-V4.1-Flash 引原文），
  *                  不联网、不用模型通用知识、不带多轮上下文；
  *  - auto  自动（默认）：先做本地检索，top1 相似度 ≥ 阈值 → 走本地 RAG 引原文（仅首轮无历史时缓存）；
  *                  未命中 → 意图路由：天气类调免费天气接口 / 政策·时效类走阿里云百炼联网搜索 /

@@ -82,6 +82,9 @@ services:
       TZ: Asia/Shanghai
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # 多轮评测归档目录（eval_history/<runId>.json/.csv）单独挂卷，容器重建后仍保留
+    volumes:
+      - eval_history:/app/eval_history
     ports:
       - "${BACKEND_PORT:-8080}:8080"
 
@@ -110,3 +113,4 @@ volumes:
   mysql_data:
   qdrant_data:
   ollama_data:
+  eval_history:

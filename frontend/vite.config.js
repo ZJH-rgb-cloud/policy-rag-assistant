@@ -1,8 +1,8 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-// 评测跑批是长请求（40 题 × A/B 约 5~15 分钟），代理超时同步放宽到 30 分钟
-const LONG_TIMEOUT = 1800000
+// 评测跑批是长请求（默认 3 轮 × 40 题 × A/B 约 20~30 分钟，5 轮更久），代理超时放宽到 60 分钟
+const LONG_TIMEOUT = 3600000
 
 export default defineConfig({
   plugins: [vue()],
