@@ -305,7 +305,7 @@ async function loadEvalLatest(silent = false) {
 async function runEval() {
   if (evalRunning.value) return
   const ok = window.confirm(
-    '将先清空两条线路的向量库并灌入同一份测试文档（TEST_DOC），再对 6 个固定问题各跑 A/B 两条链路，约 1 分钟，会消耗硅基流动额度。继续？'
+    '将先清空两条线路的向量库并灌入同一份测试文档（TEST_DOC），再对 6 个固定问题各跑 A/B 两条链路，约 1 分钟，会消耗硅基流动额度。仅管理员账号可操作，继续？'
   )
   if (!ok) return
   evalRunning.value = true

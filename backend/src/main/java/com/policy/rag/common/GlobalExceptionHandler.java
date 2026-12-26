@@ -83,6 +83,14 @@ public class GlobalExceptionHandler {
         return Result.fail(404, "接口不存在：" + e.getResourcePath());
     }
 
+    /** 已登录但角色无权执行（例如普通用户调用 /eval/init、/eval/run） */
+    @ExceptionHandler(ForbiddenException.class)
+    public Result<Object> handleForbidden(ForbiddenException e) {
+        String msg = e.getMessage() == null || e.getMessage().isBlank() ? "无权限执行此操作" : e.getMessage();
+        log.warn("[异常] 无权限：{}", msg);
+        return Result.fail(403, msg);
+    }
+
     /** 业务层明确的参数/状态错误（如：问题不能为空） */
     @ExceptionHandler(IllegalArgumentException.class)
     public Result<Object> handleBadArgument(IllegalArgumentException e) {

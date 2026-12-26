@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS chat_record (
     question TEXT NOT NULL COMMENT '用户问题',
     answer MEDIUMTEXT COMMENT '模型回答',
     session_id VARCHAR(64) DEFAULT NULL COMMENT '会话ID（智能助手多轮对话归组，原问答记录为 NULL）',
+    user_id BIGINT DEFAULT NULL COMMENT '所属用户ID（会话按用户隔离；历史数据可为 NULL，后端启动时自动补列）',
     create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '提问时间',
     PRIMARY KEY (id),
-    KEY idx_session_id (session_id)
+    KEY idx_user_session (user_id, session_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '问答记录表';

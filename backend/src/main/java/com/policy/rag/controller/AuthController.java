@@ -55,6 +55,9 @@ public class AuthController {
         user.setUsername(username);
         user.setPassword(passwordHasher.hash(password)); // 只存哈希，不存明文
         user.setNickname(username);
+        // 第一个注册的用户自动成为管理员（方便新部署后直接进评测页），之后注册的都是普通用户；
+        // 已有数据库由管理员用 SQL 指定角色：UPDATE sys_user SET role='ADMIN' WHERE username='...'
+        user.setRole(userMapper.countAll() == 0 ? "ADMIN" : "USER");
         userMapper.insert(user);
         return Result.success(buildAuthData(user));
     }
@@ -84,6 +87,7 @@ public class AuthController {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", user.getId());
         data.put("username", user.getUsername());
+        data.put("role", user.getRole() == null ? "USER" : user.getRole());
         return Result.success(data);
     }
 
@@ -91,6 +95,7 @@ public class AuthController {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("token", jwtUtil.createToken(user.getId(), user.getUsername()));
         data.put("username", user.getUsername());
+        data.put("role", user.getRole() == null ? "USER" : user.getRole());
         return data;
     }
 }

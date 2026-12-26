@@ -7,6 +7,7 @@ import com.policy.rag.service.RagService;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -51,9 +52,10 @@ public class RagController {
      * 返回：{"answer": "...", "cacheHit": true/false, "costMs": 12}
      */
     @PostMapping("/ask")
-    public Result<Map<String, Object>> ask(@RequestBody Map<String, String> body) {
+    public Result<Map<String, Object>> ask(@RequestAttribute("userId") Long userId,
+                                           @RequestBody Map<String, String> body) {
         try {
-            AskResult r = ragService.ask(body.get("question"));
+            AskResult r = ragService.ask(body.get("question"), null, userId);
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("answer", r.getAnswer());
             data.put("cacheHit", r.isCacheHit());

@@ -1,6 +1,6 @@
 # 政策智能问答系统（Policy RAG Assistant）
 
-> 面向政策文档的检索增强问答系统：支持**云端 / 本地双线路 A/B 对比**、**Redis 问答缓存**、**JWT 登录鉴权**，并额外提供「仅本地 / 自动 / 联网」三级路由的**智能助手**。
+> 面向政策文档的检索增强问答系统：支持**云端 / 本地双线路 A/B 对比**、**Redis 问答缓存**、**JWT 登录鉴权（USER/ADMIN 角色 + 会话按用户隔离）**，并额外提供「仅本地 / 自动 / 联网」三级路由的**智能助手**。
 
 后端 Spring Boot 3.3.5（JDK 21）+ MyBatis + MySQL 8 + Redis + Qdrant，前端 Vue 3 + Vite。支持 PDF 上传与纯文本入库，问答结果附来源片段；自动/联网模式下未入库的问题可交给大模型知识、免费天气接口或联网搜索兜底。
 
@@ -15,12 +15,12 @@
 | 文档入库与检索 | 上传 PDF 或粘贴纯文本 → 分块 → 向量化 → 写入 Qdrant → 检索 top3 生成回答 | PDFBox 解析；`TextSplitter` 按 500 字 / 重叠 100 切块；bge-m3（1024 维）与 nomic-embed-text（768 维）分库存储 |
 | 双线路 A/B 对比 | 线路 A：硅基流动云端（bge-m3 + Qwen2.5-7B）；线路 B：Ollama 本地（nomic-embed-text + qwen:7b） | 两条独立 Service + 两份 Qdrant 集合（`policy_docs` / `policy_doc_b`），前端一键切换 |
 | 智能助手（三级路由） | `仅本地` / `自动`（默认） / `联网` 三种模式；答案带来源标签（本地 / 天气 / 联网 / 模型知识） | 自动模式先做本地检索并按 top1 相似度阈值分流；未命中时：天气→免费接口（Open-Meteo 主、wttr.in 备），政策/时效类→阿里云百炼原生接口联网搜索并附来源链接，其余→模型直答 |
-| 多轮对话 | 同一会话携带最近 3 轮上下文；天气追问「那后天呢」会从历史回溯城市 | `chat_record.session_id` 归组；`chat_record` 增加会话列由启动初始化器自动完成 |
-| 会话管理 | 历史会话列表、切换加载、删除会话、新建会话 | `GET /api/assistant/sessions`、`DELETE /api/assistant/sessions/{id}`；前端逐字打字机展示（仅展示层） |
+| 多轮对话 | 同一会话携带最近 3 轮上下文；天气追问「那后天呢」会从历史回溯城市 | `chat_record.user_id + session_id` 按登录用户隔离归组；缺列由启动初始化器自动补齐 |
+| 会话管理 | 历史会话列表、切换加载、删除会话、新建会话（只操作当前登录用户自己的会话） | `GET /api/assistant/sessions`、`DELETE /api/assistant/sessions/{id}`；userId 取自 JWT 不信任前端；前端逐字打字机展示（仅展示层） |
 | Redis 问答缓存 | 仅本地 RAG 问答结果缓存 30 分钟，命中直接返回 | key = `rag:cache:线路:mode:问题哈希`；联网结果与模型直答**不缓存**；Redis 不可用时自动降级直连 |
-| 登录鉴权 | 注册 / 登录 / 退出，PBKDF2 加盐哈希存储密码，JWT（HS256）2 小时有效 | `AuthInterceptor` 拦截 `/api/**`、`/rag/**`（排除登录注册与健康检查）；前端 401 自动退回登录页 |
-| A/B 评测与可视化 | 固定 6 题对两条线路分别跑批，拆分检索/生成耗时，结果写 CSV 与 JSON 供页面展示 | `/eval/init` 灌入同一份测试文档保证公平；`/eval/run` 逐题计时；前端堆叠条形图 + 明细表 + 答案并排 |
-| 工程化 | 统一返回结构、全局异常处理、参数校验、外部调用超时与失败降级 | `GlobalExceptionHandler`（400/404/405/415/500 中文原因）、`@Valid`、`sendAsync().get(timeout)` 硬超时 |
+| 登录鉴权 | 注册 / 登录 / 退出，PBKDF2 加盐哈希存储密码，JWT（HS256）2 小时有效；USER / ADMIN 两种角色（首个注册用户自动为管理员） | `AuthInterceptor` 拦截 `/api/**`、`/rag/**`、`/eval/**`（排除登录注册与健康检查）；会话按 `user_id` 隔离；`/eval/init`、`/eval/run`、`/eval/summary` 仅 ADMIN，且 `init` 还需 `confirm=true` 与前端二次确认；401 自动退回登录页 |
+| A/B 评测与可视化 | 固定 6 题对两条线路分别跑批，拆分检索/生成耗时，结果写 CSV 与 JSON 供页面展示 | `/eval/init` 需管理员 + 二次确认，清空同一份测试文档保证公平；`/eval/run` 仅管理员；`/eval/latest` 登录后可读；前端堆叠条形图 + 明细表 + 答案并排 |
+| 工程化 | 统一返回结构、全局异常处理、参数校验、角色鉴权、外部调用超时与失败降级 | `GlobalExceptionHandler`（400/403/404/405/415/500 中文原因）、`@Valid`、`ForbiddenException`、`sendAsync().get(timeout)` 硬超时 |
 
 ## 系统架构
 
@@ -76,7 +76,11 @@
 mysql -uroot -p < backend/sql/schema.sql
 ```
 
-`schema.sql` 会创建 `policy_rag` 库以及 `doc_info`、`chat_record` 两张表；`sys_user` 表由后端启动时的 `SchemaInitializer` 自动创建，无需手工执行。
+`schema.sql` 会创建 `policy_rag` 库以及 `doc_info`、`chat_record` 两张表；`sys_user` 表及其 `role` 列、`chat_record.user_id` 列与索引由后端启动时的 `SchemaInitializer` 自动创建/补齐，无需手工执行。
+
+> **角色约定（2026-12-26 新增）**：全新部署时**第一个注册的账号自动成为 `ADMIN`**，之后注册的都是 `USER`。
+> 已有旧库升级时启动即自动加列；如需指定已有账号为管理员：`UPDATE sys_user SET role='ADMIN' WHERE username='demo01';`
+> 历史 `chat_record` 的 `user_id` 为 NULL 时不会出现在任何人的会话列表，可按需回填为对应账号 id。
 
 ### 3. 配置密钥（不要写进代码）
 
@@ -149,10 +153,12 @@ npm run dev
 | POST | `/api/document/upload` | 是 | 线路 A 上传 PDF 并入库 |
 | POST | `/rag/b/ingest`、`/rag/b/chat` | 是 | 线路 B 入库 / 问答 |
 | GET | `/rag/cache/stats`、DELETE `/rag/cache` | 是 | 缓存统计 / 清空 |
-| GET | `/eval/latest`、`/eval/init`、`/eval/run` | 否 | 评测结果 / 重置测试库 / 跑批 |
-| POST | `/api/assistant/chat` | 是 | 智能助手提问（`sessionId`、`question`、`mode`） |
-| GET | `/api/assistant/sessions`、`/api/assistant/history` | 是 | 会话列表 / 会话历史 |
-| DELETE | `/api/assistant/sessions/{sessionId}` | 是 | 删除会话 |
+| GET | `/eval/latest`、`/eval/search` | 是（登录） | 最近评测结果 / 单条检索（只读） |
+| GET | `/eval/init?confirm=true` | 是（管理员 + 二次确认） | 重置 A/B 测试库并灌入测试文档（破坏性，必须 `confirm=true`） |
+| GET | `/eval/run`、`/eval/summary` | 是（管理员） | 跑 6 题批量评测 / 同链路仅返回均值 |
+| POST | `/api/assistant/chat` | 是 | 智能助手提问（`sessionId`、`question`、`mode`；记录归属当前用户） |
+| GET | `/api/assistant/sessions`、`/api/assistant/history` | 是 | 当前用户的会话列表 / 会话历史 |
+| DELETE | `/api/assistant/sessions/{sessionId}` | 是 | 删除当前用户的会话（不会影响他人同名会话） |
 
 ## 项目结构
 
@@ -195,6 +201,8 @@ policy-rag-assistant
 | 百炼兼容接口联网后拿不到来源链接 | OpenAI 兼容模式不返回搜索来源 | 联网走百炼原生接口，读取 `search_info.search_results`（标题/链接/站点） |
 | 一键逐字输出后页面不更新 | 直接改刚 push 进数组的原始对象，不触发 Vue 响应式 | 改为修改数组里的代理对象，并配合光标动画与自动滚动 |
 | 接口出错时前端只看到 500 白页 | Controller 直接抛 `RuntimeException` | 新增 `@RestControllerAdvice` 统一输出 `{code,msg,data}`，配合 `@Valid` 参数校验 |
+| 普通用户能看到并删除所有人的助手会话 | 会话只按 `session_id` 查询，没记录归属，`/eval/**` 也免登录 | 2026-12-26：`chat_record` 加 `user_id`，所有查询/删除按 JWT 里的 userId 过滤；`/eval/**` 纳入登录，`init/run/summary` 仅 ADMIN，`init` 还要 `confirm=true` + 前端二次确认 |
+| 同机另一个 MySQL 抢占 3306 导致登录失败 | 两个 MySQL 都默认 3306/33060，启动脚本只看端口不认实例 | 学习库 MySQL 改 3307/33070；桌面启动脚本按 `mysqld.exe` 路径判断归属，端口检测改 `findstr /C:":3306 "`（避免匹配 33060） |
 | PDF 解析为空 | 只使用 PDFBox 抽文本，扫描件无文本层 | 已知限制，见下方「局限与改进方向」 |
 
 ## 评测结果说明（请如实看待）
@@ -207,8 +215,8 @@ policy-rag-assistant
 ## 局限与改进方向
 
 - 无单元测试；计划为 `JwtUtil`、`PasswordHasher`、`IntentRouter`、`TextSplitter`、缓存 key 生成补 JUnit 测试。
-- `/eval/**` 目前未纳入鉴权，演示环境可接受，正式部署需保护；`test` 接口同理。
-- `SessionId` 未与用户账号绑定，所有登录用户共享同一批会话（适合单机演示，多用户场景需加 user_id 隔离）。
+- 评测写操作已限制为 ADMIN（`/eval/init` 还要 `confirm=true`），但当前没有后台用户管理界面与操作审计日志，管理员由 SQL 指定；评测结果仍是共享的单份 `rag_eval_last.json`。
+- 会话已按 `user_id` 隔离（2026-12-26）；但文档库与向量集合仍是全局共享，尚未做按用户/租户的知识库隔离与文档归属。
 - 扫描件 PDF 无文本层，需要 OCR；向量入库尚未做文档去重和增量删除。
 - 本地命中阈值 0.55 是实测经验值，未做大规模标注校准。
 - 智能助手采用**规则 + 阈值路由**，并未使用 Agent 的工具调用（Function Calling）；如果后续要做，可把本地检索、天气、联网封装成工具由模型选择。

@@ -15,5 +15,7 @@ public class SysUser {
     /** 密码哈希，格式：pbkdf2_sha256$迭代次数$盐$哈希 */
     private String password;
     private String nickname;
+    /** 角色：USER 普通用户 / ADMIN 管理员（仅管理员可执行 /eval/init、/eval/run 等评测操作） */
+    private String role;
     private LocalDateTime createTime;
 }

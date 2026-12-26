@@ -112,8 +112,9 @@ export function evalLatest() {
   return http.get('/eval/latest').then(unwrap) // data: {savedAt, summary, records, csv} 或 null
 }
 
+// 2026-12-26：/eval/init 为破坏性操作，后端要求管理员 + confirm=true，前端 runEval 已弹二次确认
 export function evalInit() {
-  return http.get('/eval/init').then(unwrap) // 清空 A/B 两库并灌入同一份测试文档
+  return http.get('/eval/init', { params: { confirm: true } }).then(unwrap) // 清空 A/B 两库并灌入同一份测试文档
 }
 
 export function evalRun() {

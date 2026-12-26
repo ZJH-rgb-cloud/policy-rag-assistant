@@ -118,18 +118,10 @@ public class RagService {
     }
 
     /**
-     * 问答（带 Redis 缓存）：先查缓存 → 命中直接返回；
-     * 未命中才走 问题向量化 → Qdrant 检索 → 拼上下文 → 大模型生成 → 存 MySQL → 写缓存
+     * 问答（带会话 ID 与用户 ID）：与原有缓存 / 检索 / 生成链路完全相同，
+     * 把 user_id 与 session_id 一起写进 chat_record，便于会话按用户隔离（2026-12-26 新增 userId）。
      */
-    public AskResult ask(String question) {
-        return ask(question, null);
-    }
-
-    /**
-     * 问答（可带会话 ID）：与 {@link #ask(String)} 完全同一套缓存与链路，
-     * 只是把会话 ID 写进 chat_record，供智能助手“仅本地”模式归入多轮会话（2026-12-23 新增）。
-     */
-    public AskResult ask(String question, String sessionId) {
+    public AskResult ask(String question, String sessionId, Long userId) {
         if (question == null || question.isBlank()) {
             throw new RuntimeException("问题不能为空");
         }
@@ -154,6 +146,7 @@ public class RagService {
         String answer = siliconFlowClient.chat(question, context);
 
         ChatRecord record = new ChatRecord();
+        record.setUserId(userId);
         record.setQuestion(question);
         record.setAnswer(answer);
         record.setSessionId(sessionId);
@@ -177,7 +170,10 @@ public class RagService {
         cacheService.clear(); // 文档被删除，旧缓存作废
     }
 
-    public List<ChatRecord> listChats() {
-        return chatRecordMapper.listRecent();
+    public List<ChatRecord> listChats(Long userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        return chatRecordMapper.listRecent(userId);
     }
 }

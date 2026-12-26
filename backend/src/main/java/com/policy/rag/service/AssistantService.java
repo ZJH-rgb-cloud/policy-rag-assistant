@@ -77,7 +77,14 @@ public class AssistantService {
         this.weatherClient = weatherClient;
     }
 
-    public AssistantReply ask(AssistantRequest req) {
+    /**
+     * 提问（2026-12-26 起必须带登录用户 userId）：
+     * 写入的 chat_record 会记录 user_id，后续历史 / 会话列表 / 删除都只操作当前用户自己的记录。
+     */
+    public AssistantReply ask(AssistantRequest req, Long userId) {
+        if (userId == null) {
+            throw new IllegalArgumentException("未登录或用户信息缺失");
+        }
         if (req == null || req.getQuestion() == null || req.getQuestion().isBlank()) {
             throw new IllegalArgumentException("问题不能为空");
         }
@@ -86,35 +93,29 @@ public class AssistantService {
             throw new IllegalArgumentException("问题过长，请控制在 800 字以内");
         }
         String mode = normalizeMode(req.getMode());
-        String sessionId = blank(req.getSessionId()) ? "default" : req.getSessionId().trim();
-        if (sessionId.length() > 64) {
-            sessionId = sessionId.substring(0, 64);
-        }
+        String sessionId = normalizeSessionId(req.getSessionId());
         long start = System.currentTimeMillis();
-        log.info("[智能助手] session={} mode={} question={}", sessionId, mode, question);
+        log.info("[智能助手] user={} session={} mode={} question={}", userId, sessionId, mode, question);
 
         if ("local".equals(mode)) {
-            return localMode(question, sessionId, start);
+            return localMode(question, sessionId, start, userId);
         }
-        List<ChatRecord> history = loadHistory(sessionId);
+        List<ChatRecord> history = loadHistory(sessionId, userId);
         if ("web".equals(mode)) {
-            return webOrDegrade(question, sessionId, history, start, "web");
+            return webOrDegrade(question, sessionId, history, start, "web", userId);
         }
-        return autoMode(question, sessionId, history, start);
+        return autoMode(question, sessionId, history, start, userId);
     }
 
-    /** 查询会话最近记录（时间正序），供前端刷新恢复；最多取 50 条用于侧栏切换会话 */
-    public List<ChatRecord> history(String sessionId) {
-        if (blank(sessionId)) {
+    /** 查询当前用户某会话最近记录（时间正序），供前端刷新恢复；最多取 50 条用于侧栏切换会话 */
+    public List<ChatRecord> history(String sessionId, Long userId) {
+        if (blank(sessionId) || userId == null) {
             return List.of();
         }
-        String sid = sessionId.trim();
-        if (sid.length() > 64) {
-            sid = sid.substring(0, 64);
-        }
+        String sid = normalizeSessionId(sessionId);
         List<ChatRecord> list;
         try {
-            list = chatRecordMapper.listBySession(sid, 50);
+            list = chatRecordMapper.listBySession(userId, sid, 50);
         } catch (Exception e) {
             log.warn("[智能助手] 查询会话历史失败：{}", e.getMessage());
             return List.of();
@@ -124,33 +125,36 @@ public class AssistantService {
         return chrono;
     }
 
-    /** 会话列表（2026-12-23 B3a）：最近活跃的会话在前，每个会话带标题（首问）、轮数、最后时间 */
-    public List<SessionSummary> sessions(int limit) {
+    /** 当前用户的会话列表（2026-12-26 起按 user_id 隔离）：最近活跃在前，带标题（首问）、轮数、最后时间 */
+    public List<SessionSummary> sessions(int limit, Long userId) {
+        if (userId == null) {
+            return List.of();
+        }
         int n = Math.max(1, Math.min(limit, 100));
         try {
-            return chatRecordMapper.listSessions(n);
+            return chatRecordMapper.listSessions(userId, n);
         } catch (Exception e) {
             log.warn("[智能助手] 查询会话列表失败：{}", e.getMessage());
             return List.of();
         }
     }
 
-    /** 删除指定会话的全部问答记录（2026-12-23 B3a） */
-    public int deleteSession(String sessionId) {
+    /** 删除当前用户的指定会话（不会删到其他用户的同名会话） */
+    public int deleteSession(String sessionId, Long userId) {
+        if (userId == null) {
+            throw new IllegalArgumentException("未登录或用户信息缺失");
+        }
         if (blank(sessionId)) {
             throw new IllegalArgumentException("缺少会话 ID");
         }
-        String sid = sessionId.trim();
-        if (sid.length() > 64) {
-            sid = sid.substring(0, 64);
-        }
-        return chatRecordMapper.deleteBySession(sid);
+        String sid = normalizeSessionId(sessionId);
+        return chatRecordMapper.deleteBySession(userId, sid);
     }
 
     // ------------------------------------------------------------------ 三种模式
 
-    private AssistantReply localMode(String question, String sessionId, long start) {
-        AskResult r = ragService.ask(question, sessionId);
+    private AssistantReply localMode(String question, String sessionId, long start, Long userId) {
+        AskResult r = ragService.ask(question, sessionId, userId);
         AssistantReply rep = base(r.getAnswer(), sessionId, "local", r.isCacheHit(), elapsed(start));
         rep.setRoute("local");
         rep.setRouteLabel("本地政策库");
@@ -158,7 +162,8 @@ public class AssistantService {
         return rep;
     }
 
-    private AssistantReply autoMode(String question, String sessionId, List<ChatRecord> history, long start) {
+    private AssistantReply autoMode(String question, String sessionId, List<ChatRecord> history,
+                                    long start, Long userId) {
         boolean cacheable = history.isEmpty();
 
         // ① 仅首轮无历史时查 Redis（key 带模式，避免与“仅本地”串缓存）
@@ -189,7 +194,7 @@ public class AssistantService {
                     log.warn("[智能助手] 本地命中但生成失败，改走兜底：{}", e.getMessage());
                 }
                 if (answer != null && !answer.isBlank() && !answer.contains("无法回答")) {
-                    saveRecord(sessionId, question, answer);
+                    saveRecord(sessionId, userId, question, answer);
                     if (cacheable) {
                         cacheService.put("assistant", "auto", question, answer);
                     }
@@ -209,15 +214,16 @@ public class AssistantService {
         IntentRouter.Intent intent = router.route(question);
         log.info("[智能助手] 本地未命中（top={}，阈值={}），路由结果={}", hits.isEmpty() ? "无" : hits.get(0).get("score"), threshold, intent);
         if (intent == IntentRouter.Intent.WEATHER) {
-            return weatherReply(question, sessionId, history, start);
+            return weatherReply(question, sessionId, history, start, userId);
         }
         if (intent == IntentRouter.Intent.WEB) {
-            return webOrDegrade(question, sessionId, history, start, "auto");
+            return webOrDegrade(question, sessionId, history, start, "auto", userId);
         }
-        return generalReply(question, sessionId, history, start, false, null);
+        return generalReply(question, sessionId, history, start, false, null, userId);
     }
 
-    private AssistantReply weatherReply(String question, String sessionId, List<ChatRecord> history, long start) {
+    private AssistantReply weatherReply(String question, String sessionId, List<ChatRecord> history,
+                                        long start, Long userId) {
         int dayOffset = router.dayOffset(question);
         String city = router.extractCity(question);
         WeatherClient.WeatherResult wr = city == null ? null : weatherClient.weather(city, dayOffset);
@@ -238,14 +244,14 @@ public class AssistantService {
         }
         if (city == null || wr == null) {
             String ask = "请告诉我要查询哪个城市的天气，例如：“东莞今天天气怎么样”。";
-            saveRecord(sessionId, question, ask);
+            saveRecord(sessionId, userId, question, ask);
             AssistantReply rep = base(ask, sessionId, "auto", false, elapsed(start));
             rep.setRoute("weather");
             rep.setRouteLabel("天气工具");
             rep.setNotice("自动模式 · 未识别到城市名：天气查询需要城市（Open-Meteo 免费接口，无需搜索 API）");
             return rep;
         }
-        saveRecord(sessionId, question, wr.text());
+        saveRecord(sessionId, userId, question, wr.text());
         AssistantReply rep = base(wr.text(), sessionId, "auto", false, elapsed(start));
         rep.setRoute("weather");
         rep.setRouteLabel("天气工具");
@@ -258,11 +264,12 @@ public class AssistantService {
     }
 
     private AssistantReply webOrDegrade(String question, String sessionId, List<ChatRecord> history,
-                                        long start, String mode) {
+                                        long start, String mode, Long userId) {
         String prefix = "web".equals(mode) ? "联网模式" : "自动模式";
         if (!bailianClient.available()) {
             return generalReply(question, sessionId, history, start, true,
-                    prefix + " · 未配置百炼 API Key，无法联网搜索，已降级为模型自身知识回答，涉及政策请以官方最新发布为准");
+                    prefix + " · 未配置百炼 API Key，无法联网搜索，已降级为模型自身知识回答，涉及政策请以官方最新发布为准",
+                    userId);
         }
         try {
             List<Map<String, String>> messages = buildMessages(WEB_SYSTEM, history, question);
@@ -271,7 +278,7 @@ public class AssistantService {
             if (blank(answer)) {
                 throw new IllegalStateException("联网搜索返回为空");
             }
-            saveRecord(sessionId, question, answer);
+            saveRecord(sessionId, userId, question, answer);
             AssistantReply rep = base(answer, sessionId, mode, false, elapsed(start));
             rep.setRoute("web");
             rep.setRouteLabel("联网搜索");
@@ -285,12 +292,13 @@ public class AssistantService {
         } catch (Exception e) {
             log.warn("[智能助手] 联网搜索失败，降级为模型直答：{}", e.getMessage());
             return generalReply(question, sessionId, history, start, true,
-                    prefix + " · 联网搜索失败（" + shorten(e.getMessage()) + "），已降级为模型自身知识回答，涉及政策请以官方最新发布为准");
+                    prefix + " · 联网搜索失败（" + shorten(e.getMessage()) + "），已降级为模型自身知识回答，涉及政策请以官方最新发布为准",
+                    userId);
         }
     }
 
     private AssistantReply generalReply(String question, String sessionId, List<ChatRecord> history,
-                                        long start, boolean degraded, String notice) {
+                                        long start, boolean degraded, String notice, Long userId) {
         if (!bailianClient.available()) {
             throw new IllegalStateException("未配置百炼 API Key（app.assistant.api-key），智能助手无法调用大模型");
         }
@@ -299,7 +307,7 @@ public class AssistantService {
         if (blank(answer)) {
             throw new IllegalStateException("模型未返回内容");
         }
-        saveRecord(sessionId, question, answer);
+        saveRecord(sessionId, userId, question, answer);
         AssistantReply rep = base(answer, sessionId, "auto", false, elapsed(start));
         rep.setRoute("model");
         rep.setRouteLabel("模型通用知识");
@@ -365,13 +373,13 @@ public class AssistantService {
         return m;
     }
 
-    private List<ChatRecord> loadHistory(String sessionId) {
+    private List<ChatRecord> loadHistory(String sessionId, Long userId) {
         int limit = Math.max(0, props.getHistoryTurns()) * 2;
         if (limit <= 0) {
             return List.of();
         }
         try {
-            List<ChatRecord> list = chatRecordMapper.listBySession(sessionId, limit);
+            List<ChatRecord> list = chatRecordMapper.listBySession(userId, sessionId, limit);
             List<ChatRecord> chrono = new ArrayList<>(list);
             Collections.reverse(chrono);
             return chrono;
@@ -381,9 +389,10 @@ public class AssistantService {
         }
     }
 
-    private void saveRecord(String sessionId, String question, String answer) {
+    private void saveRecord(String sessionId, Long userId, String question, String answer) {
         try {
             ChatRecord record = new ChatRecord();
+            record.setUserId(userId);
             record.setQuestion(question);
             record.setAnswer(answer);
             record.setSessionId(sessionId);
@@ -401,6 +410,15 @@ public class AssistantService {
         rep.setCacheHit(cacheHit);
         rep.setCostMs(costMs);
         return rep;
+    }
+
+    /** 会话 ID：缺省为 default；只允许 1-64 位字母/数字/下划线/连字符（前端生成形如 s...，历史演示 ID 形如 s-demo-01） */
+    private static String normalizeSessionId(String raw) {
+        String sid = blank(raw) ? "default" : raw.trim();
+        if (sid.length() > 64 || !sid.matches("^[A-Za-z0-9_-]+$")) {
+            throw new IllegalArgumentException("sessionId 格式不正确（1-64 位字母、数字、下划线或连字符）");
+        }
+        return sid;
     }
 
     private static String normalizeMode(String raw) {
